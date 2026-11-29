@@ -22,6 +22,9 @@ defmodule Xander.ChainSync.Intersection do
   def find_target(_transport, _socket, :babbage, network),
     do: Ledger.babbage_boundary_target(network)
 
+  def find_target(_transport, _socket, :alonzo, network),
+    do: Ledger.alonzo_boundary_target(network)
+
   def find_target(_transport, _socket, :origin, _network), do: {:ok, Ledger.genesis_target()}
 
   def find_target(_transport, _socket, {slot_number, block_hash}, _network),

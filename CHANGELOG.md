@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Xander.ChainSync` support for Alonzo era blocks. Use `sync_from: :alonzo`
+to sync from the start of the Alonzo era (currently supported on the mainnet
+and preview networks). On preview, which starts in the Alonzo era, this syncs
+from the first block of the chain. Alonzo blocks are passed to `handle_block/2`
+with `era: :alonzo`.
 - `Xander.ChainSync` support for Babbage era blocks. Use `sync_from: :babbage`
 to sync from the start of the Babbage era (currently supported on the mainnet
 and preview networks). Blocks passed to `handle_block/2` now include an `:era`
@@ -38,6 +43,12 @@ transport-specific logic.
 - Refactored `Xander.ChainSync` to use the new `Xander.Transport` module.
 
 ### Fixed
+
+- Fix `Xander.ChainSync` accepting Babbage and Conway block headers with the
+wrong number of header body fields. A malformed header could give the wrong
+field as the block body size. The header body must now have exactly 10
+fields, and a header with a different number of fields returns
+`{:error, :unsupported_era}`.
 
 - Fix `Xander.ChainSync` staying in the `disconnected` state forever, with
 the socket open, when the connection, the handshake or the intersection

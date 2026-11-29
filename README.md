@@ -182,6 +182,8 @@ For a more detailed description of different ways to use this library, read the 
 
   A successful submission should return the transaction ID. This ID can be used to check the status of the transaction on any Cardano blockchain explorer.
 
+  To sync from the start of the Alonzo era (supported on mainnet and preview), set `sync_from: :alonzo` in `FollowDaChain.start_link/1` and run the same commands. The preview network starts in the Alonzo era, so on preview this syncs from the first block of the chain.
+
   ## Using Docker
 
   This assumes you have Docker installed. No Elixir installation is required.

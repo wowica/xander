@@ -70,6 +70,34 @@ defmodule Xander.ChainSync.Ledger do
     end
   end
 
+  # Last block of the Mary era on each network. Intersecting at this point
+  # makes the node stream blocks starting from the first Alonzo block.
+  # Networks that start in the Alonzo era use :origin.
+  @alonzo_boundaries %{
+    # First Alonzo block on mainnet is block 6236060 at slot 39916975.
+    mainnet: {39_916_796, "e72579ff89dc9ed325b723a33624b596c08141c7bd573ecfff56a1f7229e4d09"},
+    # Preview starts in the Alonzo era. Its first block is block 0 at slot 0.
+    preview: :origin
+  }
+
+  @doc """
+  Returns the networks for which an Alonzo era boundary point is known.
+  """
+  def alonzo_supported_networks, do: Map.keys(@alonzo_boundaries)
+
+  @doc """
+  Returns the intersection target from which syncing starts at the first
+  Alonzo block of the given network: the last Mary era block, or the genesis
+  target for networks that start in the Alonzo era.
+  """
+  def alonzo_boundary_target(network) do
+    case Map.fetch(@alonzo_boundaries, network) do
+      {:ok, :origin} -> {:ok, genesis_target()}
+      {:ok, {slot, block_hash}} -> {:ok, custom_point_target(slot, block_hash)}
+      :error -> {:error, {:unsupported_network, network}}
+    end
+  end
+
   def custom_point_target(slot_number, block_hash) do
     block_bytes = Base.decode16!(block_hash, case: :lower)
 

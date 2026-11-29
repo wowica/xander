@@ -11,7 +11,7 @@ defmodule Xander.ChainSync do
   Receives block information as argument and the current state of the handler.
   The block is a map with the following keys:
 
-    * `:era` - the era of the block, either `:babbage` or `:conway`
+    * `:era` - the era of the block, one of `:alonzo`, `:babbage` or `:conway`
     * `:block_number` - the block number (height)
     * `:size` - the size of the block body in bytes
 
@@ -113,6 +113,13 @@ defmodule Xander.ChainSync do
       sync_from == :babbage && network not in Ledger.babbage_supported_networks() ->
         Logger.error(
           "Syncing from babbage is only supported on the following networks: #{inspect(Ledger.babbage_supported_networks())}"
+        )
+
+        :ignore
+
+      sync_from == :alonzo && network not in Ledger.alonzo_supported_networks() ->
+        Logger.error(
+          "Syncing from alonzo is only supported on the following networks: #{inspect(Ledger.alonzo_supported_networks())}"
         )
 
         :ignore

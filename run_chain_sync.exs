@@ -18,6 +18,9 @@ defmodule FollowDaChain do
       ## Start of the Babbage era (mainnet and preview).
       # sync_from: :babbage
 
+      ## Start of the Alonzo era (mainnet and preview).
+      # sync_from: :alonzo
+
       ## A custom point on the chain: {slot, block_hash}
       # sync_from: {55814394, "bdd4baa2c81d0500a695f836332193ea06c2ce364e585057142220fc0782144c"}
     ]
