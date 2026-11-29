@@ -10,8 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `Xander.ChainSync` support for Babbage era blocks. Use `sync_from: :babbage`
-to sync from the start of the Babbage era (currently supported on the preview
-network). Blocks passed to `handle_block/2` now include an `:era` key.
+to sync from the start of the Babbage era (currently supported on the mainnet
+and preview networks). Blocks passed to `handle_block/2` now include an `:era`
+key.
 - `Xander.Query` support for retrying connection to node when it is not available.
 - `Xander.Transport` module to abstract transport layer details for connecting
 to Cardano nodes, providing a unified interface for both Unix socket

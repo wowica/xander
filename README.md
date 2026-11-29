@@ -228,9 +228,10 @@ For a more detailed description of different ways to use this library, read the 
   CARDANO_NETWORK=preprod CARDANO_NODE_SOCKET_PATH=/path/to/preprod-node.socket elixir run_chain_sync.exs
   ```
 
-  To sync from the start of the Babbage era on the preview network, set `sync_from: :babbage` in `FollowDaChain.start_link/1` and run:
+  To sync from the start of the Babbage era (supported on mainnet and preview), set `sync_from: :babbage` in `FollowDaChain.start_link/1` and run:
 
   ```
+  CARDANO_NETWORK=mainnet CARDANO_NODE_SOCKET_PATH=/path/to/mainnet-node.socket elixir run_chain_sync.exs
   CARDANO_NETWORK=preview CARDANO_NODE_SOCKET_PATH=/path/to/preview-node.socket elixir run_chain_sync.exs
   ```
 

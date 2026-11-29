@@ -15,8 +15,7 @@ defmodule FollowDaChain do
       ## Start of the Conway era (mainnet, preprod and preview).
       sync_from: :conway
 
-      ## Start of the Babbage era (currently preview only).
-      ## Requires CARDANO_NETWORK=preview.
+      ## Start of the Babbage era (mainnet and preview).
       # sync_from: :babbage
 
       ## A custom point on the chain: {slot, block_hash}

@@ -48,6 +48,8 @@ defmodule Xander.ChainSync.Ledger do
   # Last block of the Alonzo era on each network. Intersecting at this point
   # makes the node stream blocks starting from the first Babbage block.
   @babbage_boundaries %{
+    # First Babbage block on mainnet is block 7791699 at slot 72316896.
+    mainnet: {72_316_796, "c58a24ba8203e7629422a24d9dc68ce2ed495420bf40d9dab124373655161a20"},
     # First Babbage block on preview is block 13012 at slot 259215.
     preview: {259_180, "0ad91d3bbe350b1cfa05b13dba5263c47c5eca4f97b3a3105eba96416785a487"}
   }

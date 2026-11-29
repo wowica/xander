@@ -135,8 +135,10 @@ defmodule Xander.ChainSync.IntersectionTest do
       transport = test_transport()
       socket = {:test_error, :unexpected_recv}
 
-      assert {:ok, target} = Intersection.find_target(transport, socket, :babbage, :preview)
-      assert {:ok, target} == Ledger.babbage_boundary_target(:preview)
+      for network <- [:mainnet, :preview] do
+        assert {:ok, target} = Intersection.find_target(transport, socket, :babbage, network)
+        assert {:ok, target} == Ledger.babbage_boundary_target(network)
+      end
     end
 
     test "returns error when sync_from is :babbage on an unsupported network" do
