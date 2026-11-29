@@ -19,7 +19,8 @@ Elixir client for Cardano's Ouroboros networking protocol. This library can be u
   - get_current_era
   - get_current_block_height
   - get_current_tip
-- [x] Chain-Sync (support for Babbage and Conway eras)
+- [x] Chain-Sync (support for Alonzo, Babbage and Conway eras)
+  - decoding of transaction inputs, outputs and collateral for Conway blocks
 
 ## Quickstart
 
@@ -222,7 +223,30 @@ For a more detailed description of different ways to use this library, read the 
   1. Populate the environment variable `CARDANO_NODE_SOCKET_PATH` with a socket file for a fully synced **mainnet** Cardano node.
   2. Run `elixir run_chain_sync.exs`
 
-  Using default settings, this will start syncing from the start of the Conway era. For each block, the block number (height) and block size (in bytes) will be displayed.
+  Using default settings, this will start syncing from the start of the Conway era. For each block, the block number (height) and block size (in bytes) will be displayed. For Conway blocks, the number of transactions in the block is also displayed, along with the following for each transaction:
+
+  * the transaction hash, and whether the transaction is valid or failed phase 2 (script) validation
+  * the inputs it spends (`spends`), as `tx_hash#index`
+  * its outputs, with their index, address and value (lovelace and native assets)
+  * its collateral inputs (`collaterals`) and collateral return output, when present
+
+  ```
+  era: conway, block_number: 2344119, size: 12217, transactions: 1
+    tx #0 80395503d02e26e3842c42d2610a41c6404c8c9a8218cf9a39e7ebb429f31a73 (valid)
+      spends:
+        8fb0bd04b91b16825470d0648dce1c48b9794b2f523942e94801a185c63eca4b#0
+        f4627ec3caab1ddf4298f07079b6af97ad5fa415611f552dc8679235291165f3#0
+      outputs:
+        #0 addr_test1wruy35kumnu7lwsarjycq965mvvfp88ygeg0jzyr9vvry2cfu9u6c: 5000000 lovelace + 1 f848d2dcdcf9efba1d1c89801754db18909ce44650f908832b18322b.4144412048616e646c652053657474696e6773
+        #1 addr_test1wruy35kumnu7lwsarjycq965mvvfp88ygeg0jzyr9vvry2cfu9u6c: 39203760 lovelace
+        #2 addr_test1qz8576c3ra3wpcvq43ac6tyjavsxg0ljfdmj999auux35r5j2hwax7w5ku9pfzwquc6kkn70u45teq0jrp9khwmh86pqwzg6sz: 9961094326 lovelace
+      collaterals:
+        8fb0bd04b91b16825470d0648dce1c48b9794b2f523942e94801a185c63eca4b#0
+      collateral return:
+        #3 addr_test1qz8576c3ra3wpcvq43ac6tyjavsxg0ljfdmj999auux35r5j2hwax7w5ku9pfzwquc6kkn70u45teq0jrp9khwmh86pqwzg6sz: 8947129 lovelace
+  ```
+
+  This is enough information to track the balance of each address: a valid transaction spends its inputs and creates its outputs, while an invalid one spends its collateral inputs and creates its collateral return output. `Xander.ChainSync.Transaction.consumed_inputs/1` and `Xander.ChainSync.Transaction.produced_outputs/1` apply these rules.
 
   If you wish to connect with one of the testnets, set `CARDANO_NETWORK` (e.g. `CARDANO_NETWORK=preview`). Syncing from the start of the Conway era (`sync_from: :conway`) is supported on mainnet, preprod and preview. See comments on the `FollowDaChain.start_link/1` function for other points in the chain to start syncing from.
 

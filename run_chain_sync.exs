@@ -30,9 +30,47 @@ defmodule FollowDaChain do
   end
 
   @impl true
+  def handle_block(%{era: :conway, transactions: transactions} = block, state) do
+    IO.puts(
+      "era: conway, block_number: #{block.block_number}, size: #{block.size}, " <>
+        "transactions: #{length(transactions)}"
+    )
+
+    Enum.each(transactions, &print_transaction/1)
+    {:ok, :next_block, state}
+  end
+
   def handle_block(%{era: era, block_number: block_number, size: size}, state) do
     IO.puts("era: #{era}, block_number: #{block_number}, size: #{size}")
     {:ok, :next_block, state}
+  end
+
+  defp print_transaction(tx) do
+    status = if tx.valid?, do: "valid", else: "invalid"
+    IO.puts("  tx ##{tx.index} #{tx.hash} (#{status})")
+    IO.puts("    spends:")
+    Enum.each(tx.inputs, &IO.puts("      #{&1.tx_hash}##{&1.index}"))
+    IO.puts("    outputs:")
+    Enum.each(tx.outputs, &print_output/1)
+
+    if tx.collateral_inputs != [] do
+      IO.puts("    collaterals:")
+      Enum.each(tx.collateral_inputs, &IO.puts("      #{&1.tx_hash}##{&1.index}"))
+    end
+
+    if tx.collateral_return do
+      IO.puts("    collateral return:")
+      print_output(tx.collateral_return)
+    end
+  end
+
+  defp print_output(%{index: index, address: address, value: value}) do
+    assets =
+      for {policy_id, tokens} <- value.assets, {name, quantity} <- tokens do
+        " + #{quantity} #{policy_id}.#{name}"
+      end
+
+    IO.puts("      ##{index} #{address}: #{value.lovelace} lovelace#{Enum.join(assets)}")
   end
 
   @impl true
