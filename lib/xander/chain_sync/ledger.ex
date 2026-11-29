@@ -18,13 +18,31 @@ defmodule Xander.ChainSync.Ledger do
           }
   end
 
-  def conway_boundary_target do
-    # Last babbage block
-    slot = 133_660_799
-    block_hash = "e757d57eb8dc9500a61c60a39fadb63d9be6973ba96ae337fd24453d4d15c343"
-    block_bytes = Base.decode16!(block_hash, case: :lower)
+  # Last block of the Babbage era on each network. Intersecting at this point
+  # makes the node stream blocks starting from the first Conway block.
+  @conway_boundaries %{
+    # First Conway block on mainnet is block 10781331.
+    mainnet: {133_660_799, "e757d57eb8dc9500a61c60a39fadb63d9be6973ba96ae337fd24453d4d15c343"},
+    # First Conway block on preprod is block 2620290 at slot 68774413.
+    preprod: {68_774_372, "36f5b4a370c22fd4a5c870248f26ac72c0ac0ecc34a42e28ced1a4e15136efa4"},
+    # First Conway block on preview is block 2344009.
+    preview: {55_814_394, "bdd4baa2c81d0500a695f836332193ea06c2ce364e585057142220fc0782144c"}
+  }
 
-    %IntersectionTarget{slot: slot, block_hash: block_hash, block_bytes: block_bytes}
+  @doc """
+  Returns the networks for which a Conway era boundary point is known.
+  """
+  def conway_supported_networks, do: Map.keys(@conway_boundaries)
+
+  @doc """
+  Returns the last Babbage era block of the given network as an intersection
+  target, so that syncing starts from the first Conway block.
+  """
+  def conway_boundary_target(network) do
+    case Map.fetch(@conway_boundaries, network) do
+      {:ok, {slot, block_hash}} -> {:ok, custom_point_target(slot, block_hash)}
+      :error -> {:error, {:unsupported_network, network}}
+    end
   end
 
   # Last block of the Alonzo era on each network. Intersecting at this point

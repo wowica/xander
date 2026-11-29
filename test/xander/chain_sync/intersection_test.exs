@@ -104,13 +104,31 @@ defmodule Xander.ChainSync.IntersectionTest do
   end
 
   describe "find_target/3" do
-    test "returns conway boundary target when sync_from is :conway" do
+    test "returns mainnet conway boundary target when sync_from is :conway and no network is given" do
       transport = test_transport()
       socket = {:test_error, :unexpected_recv}
 
       assert {:ok, target} = Intersection.find_target(transport, socket, :conway)
-      assert target == Ledger.conway_boundary_target()
+      assert {:ok, target} == Ledger.conway_boundary_target(:mainnet)
       assert %IntersectionTarget{slot: 133_660_799} = target
+    end
+
+    test "returns conway boundary target for the given network when sync_from is :conway" do
+      transport = test_transport()
+      socket = {:test_error, :unexpected_recv}
+
+      for network <- [:mainnet, :preprod, :preview] do
+        assert {:ok, target} = Intersection.find_target(transport, socket, :conway, network)
+        assert {:ok, target} == Ledger.conway_boundary_target(network)
+      end
+    end
+
+    test "returns error when sync_from is :conway on an unsupported network" do
+      transport = test_transport()
+      socket = {:test_error, :unexpected_recv}
+
+      assert {:error, {:unsupported_network, :sanchonet}} =
+               Intersection.find_target(transport, socket, :conway, :sanchonet)
     end
 
     test "returns babbage boundary target for the given network when sync_from is :babbage" do

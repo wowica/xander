@@ -19,6 +19,15 @@ connections (via `:gen_tcp`) and SSL connections (via `:ssl`).
 
 ### Changed
 
+- `Xander.ChainSync` with `sync_from: :conway` now syncs from the start of the
+Conway era on the preprod and preview networks, in addition to mainnet. On
+other networks, `start_link/2` logs an error and returns `:ignore`.
+`Xander.ChainSync.Ledger.conway_boundary_target/0` is replaced by
+`conway_boundary_target/1`, which takes the network and returns
+`{:ok, target}` or `{:error, {:unsupported_network, network}}`.
+- `run_queries.exs` and `submit_tx.exs` read the network from the
+`CARDANO_NETWORK` environment variable (default `preview`), like
+`run_chain_sync.exs`.
 - Refactored `Xander.Query` to use the new `Xander.Transport` module,
 eliminating the need for mini-protocol implementations to handle
 transport-specific logic.

@@ -113,7 +113,13 @@ For a more detailed description of different ways to use this library, read the 
   Run the following command using your own Cardano node's socket path:
 
   ```bash
-  CARDANO_NODE_PATH=/your/cardano/node.socket elixir run_queries.exs
+  CARDANO_NODE_SOCKET_PATH=/your/cardano/node.socket elixir run_queries.exs
+  ```
+
+  The script connects to the preview network by default. To use a different network, set `CARDANO_NETWORK` (`mainnet`, `preprod`, `preview`, `sanchonet` or `yaci_devkit`):
+
+  ```bash
+  CARDANO_NETWORK=mainnet CARDANO_NODE_SOCKET_PATH=/your/cardano/node.socket elixir run_queries.exs
   ```
 
   ##### Setting up Unix socket mapping (optional when no direct access to Cardano node)
@@ -171,9 +177,7 @@ For a more detailed description of different ways to use this library, read the 
 
   1. Get ahold of the CBOR hex of a valid signed transaction (not covered by this library)
   2. Populate the environment variable `CARDANO_NODE_SOCKET_PATH` with a socket file for a fully synced Cardano node.
-  3. Ensure the `Config.default_config!` function call matches the network being used:
-    - `Config.default_config!(socket_path)` defaults to Mainnet
-    - `Config.default_config!(socket_path, :preview)` for Preview network
+  3. Set the environment variable `CARDANO_NETWORK` to the network being used (`mainnet`, `preprod`, `preview`, `sanchonet` or `yaci_devkit`). The default is `preview`.
   4. Run `elixir submit_tx.exs <transaction-CBOR-hex>` providing the CBOR hex as its single argument.
 
   A successful submission should return the transaction ID. This ID can be used to check the status of the transaction on any Cardano blockchain explorer.
@@ -188,14 +192,10 @@ For a more detailed description of different ways to use this library, read the 
   docker build -t xander .
   ```
 
-  2. Ensure the `Config.default_config!` function inside the `submit_tx.exs` file matches the network being used:  
-    - `Config.default_config!(socket_path)` defaults to Mainnet  
-    - `Config.default_config!(socket_path, :preview)` for Preview network
-
-  3. Get ahold of the CBOR hex of a valid signed transaction (not covered by this library)
+  2. Get ahold of the CBOR hex of a valid signed transaction (not covered by this library)
 
   Run the previously built Docker image with the `-v` argument, which mounts the path of your local socket path to 
-  the container's default socket path (`/tmp/cardano-node-preview.socket`):
+  the container's default socket path (`/tmp/cardano-node-preview.socket`). Use `-e CARDANO_NETWORK=<network>` if the node is not on the preview network:
 
   ```
   docker run --rm \
@@ -222,7 +222,11 @@ For a more detailed description of different ways to use this library, read the 
 
   Using default settings, this will start syncing from the start of the Conway era. For each block, the block number (height) and block size (in bytes) will be displayed.
 
-  If you wish to connect with one of the testnets, set `CARDANO_NETWORK` (e.g. `CARDANO_NETWORK=preview`) and see comments on the `FollowDaChain.start_link/1` function for more information on exact points in the chain to start syncing from.
+  If you wish to connect with one of the testnets, set `CARDANO_NETWORK` (e.g. `CARDANO_NETWORK=preview`). Syncing from the start of the Conway era (`sync_from: :conway`) is supported on mainnet, preprod and preview. See comments on the `FollowDaChain.start_link/1` function for other points in the chain to start syncing from.
+
+  ```
+  CARDANO_NETWORK=preprod CARDANO_NODE_SOCKET_PATH=/path/to/preprod-node.socket elixir run_chain_sync.exs
+  ```
 
   To sync from the start of the Babbage era on the preview network, set `sync_from: :babbage` in `FollowDaChain.start_link/1` and run:
 

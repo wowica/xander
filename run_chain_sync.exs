@@ -12,18 +12,15 @@ defmodule FollowDaChain do
 
   def start_link(opts) do
     initial_state = [
-      ## :conway era is only supported on mainnet
+      ## Start of the Conway era (mainnet, preprod and preview).
       sync_from: :conway
 
       ## Start of the Babbage era (currently preview only).
       ## Requires CARDANO_NETWORK=preview.
       # sync_from: :babbage
 
-      ## Preview testnet conway era boundary
+      ## A custom point on the chain: {slot, block_hash}
       # sync_from: {55814394, "bdd4baa2c81d0500a695f836332193ea06c2ce364e585057142220fc0782144c"}
-
-      ## Preprod testnet conway era boundary
-      # sync_from: {68774372, "36f5b4a370c22fd4a5c870248f26ac72c0ac0ecc34a42e28ced1a4e15136efa4"}
     ]
 
     opts = Keyword.merge(opts, initial_state)

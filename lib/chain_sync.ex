@@ -102,6 +102,13 @@ defmodule Xander.ChainSync do
 
         :ignore
 
+      sync_from == :conway && network not in Ledger.conway_supported_networks() ->
+        Logger.error(
+          "Syncing from conway is only supported on the following networks: #{inspect(Ledger.conway_supported_networks())}"
+        )
+
+        :ignore
+
       sync_from == :babbage && network not in Ledger.babbage_supported_networks() ->
         Logger.error(
           "Syncing from babbage is only supported on the following networks: #{inspect(Ledger.babbage_supported_networks())}"

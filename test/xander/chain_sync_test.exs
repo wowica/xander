@@ -325,6 +325,22 @@ defmodule Xander.ChainSyncTest do
                "Syncing from origin is only supported on the yaci_devkit network"
     end
 
+    test "ignores start when sync_from is :conway on an unsupported network" do
+      log =
+        capture_log(fn ->
+          assert :ignore ==
+                   ChainSync.start_link(TestHandler,
+                     network: :sanchonet,
+                     path: "/tmp/test.socket",
+                     port: 0,
+                     type: :socket,
+                     sync_from: :conway
+                   )
+        end)
+
+      assert log =~ "Syncing from conway is only supported"
+    end
+
     test "ignores start when sync_from is :babbage on an unsupported network" do
       log =
         capture_log(fn ->

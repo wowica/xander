@@ -24,8 +24,10 @@ tx_hex =
 alias Xander.Config
 alias Xander.Transaction
 
+network = System.get_env("CARDANO_NETWORK", "preview") |> String.to_atom()
+
 # Default config connects via a local UNIX socket
-config = Config.default_config!(socket_path, :preview)
+config = Config.default_config!(socket_path, network)
 
 case Transaction.start_link(config) do
   {:ok, pid} ->
