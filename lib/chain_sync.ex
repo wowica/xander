@@ -304,7 +304,7 @@ defmodule Xander.ChainSync do
 
   # Handles the messages already in the buffer. Returns :wait when the reply
   # to the last msgRequestNext has not fully arrived yet.
-  defp handle_buffered_messages(data) do
+  defp handle_buffered_messages(%__MODULE__{} = data) do
     case MessageBuffer.next_message(data.buffer) do
       {:incomplete, buffer} ->
         {:wait, %__MODULE__{data | buffer: buffer}}
@@ -348,14 +348,14 @@ defmodule Xander.ChainSync do
     {:wait, data}
   end
 
-  defp handle_message(%RollForward{header: header}, data) do
+  defp handle_message(%RollForward{header: header}, %__MODULE__{} = data) do
     case data.client_module.handle_block(block_info(header), data.state) do
       {:ok, :next_block, state} -> {:next_block, %__MODULE__{data | state: state}}
       {:close, state} -> {:close, %__MODULE__{data | state: state}}
     end
   end
 
-  defp handle_message(%RollBackward{point: point}, data) do
+  defp handle_message(%RollBackward{point: point}, %__MODULE__{} = data) do
     Logger.debug("Calling client_module.handle_rollback with #{inspect(point)}")
 
     rollback = %{slot_number: Map.get(point, :slot_number), block_hash: Map.get(point, :hash)}
@@ -414,7 +414,7 @@ defmodule Xander.ChainSync do
   # The node sent a message that can't be decoded or isn't valid at this
   # point of the protocol. Syncing again would fail at the same message, so
   # the process stops.
-  defp transition({:error, {reason, _details} = error, data})
+  defp transition({:error, {reason, _details} = error, %__MODULE__{} = data})
        when reason in [:invalid_message, :unexpected_message] do
     Logger.error("Stopping chain sync, could not handle message: #{inspect(error)}")
     _ = Transport.close(data.transport, data.socket)

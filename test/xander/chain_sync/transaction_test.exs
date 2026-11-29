@@ -303,14 +303,15 @@ defmodule Xander.ChainSync.TransactionTest do
     end
 
     test "an invalid transaction spends its collateral and creates its collateral return",
-         %{tx: tx} do
+         %{tx: %Transaction{} = tx} do
       tx = %Transaction{tx | valid?: false}
 
       assert Transaction.consumed_inputs(tx) == tx.collateral_inputs
       assert Transaction.produced_outputs(tx) == [tx.collateral_return]
     end
 
-    test "an invalid transaction without a collateral return creates no outputs", %{tx: tx} do
+    test "an invalid transaction without a collateral return creates no outputs",
+         %{tx: %Transaction{} = tx} do
       tx = %Transaction{tx | valid?: false, collateral_return: nil}
 
       assert Transaction.produced_outputs(tx) == []
