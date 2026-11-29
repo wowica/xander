@@ -14,6 +14,12 @@ defmodule Xander.ChainSync do
     * `:era` - the era of the block, one of `:alonzo`, `:babbage` or `:conway`
     * `:block_number` - the block number (height)
     * `:size` - the size of the block body in bytes
+    * `:transactions` - the transactions of the block, as a list of
+      `Xander.ChainSync.Transaction` structs, in block order. Only decoded
+      for Conway blocks; `nil` for the other eras. Each transaction has its
+      hash, its validity, the inputs it spends, its outputs (address and
+      value), its collateral inputs and its collateral return output. See
+      `Xander.ChainSync.Transaction` for how to use them to track balances.
 
   Returning `{:ok, :next_block, new_state}` will request the next block once
   it's made available.
@@ -44,7 +50,7 @@ defmodule Xander.ChainSync do
   alias Xander.ChainSync.Intersection
   alias Xander.ChainSync.Ledger
   alias Xander.ChainSync.Ledger.IntersectionTarget
-  alias Xander.ChainSync.Response, as: CSResponse
+  alias Xander.ChainSync.MessageBuffer
   alias Xander.ChainSync.Response.AwaitReply
   alias Xander.ChainSync.Response.IntersectFound
   alias Xander.ChainSync.Response.RollBackward
@@ -55,7 +61,6 @@ defmodule Xander.ChainSync do
   alias Xander.Handshake.Proposal
   alias Xander.Handshake.Response, as: HSResponse
   alias Xander.Messages
-  alias Xander.Util
 
   require Logger
 
@@ -65,6 +70,7 @@ defmodule Xander.ChainSync do
     :transport,
     :socket,
     :network,
+    buffer: MessageBuffer.new(),
     queue: :queue.new(),
     state: []
   ]
@@ -151,7 +157,7 @@ defmodule Xander.ChainSync do
     case Transport.connect(transport) do
       {:ok, socket} ->
         Logger.debug("Connected")
-        data = %__MODULE__{data | socket: socket}
+        data = %__MODULE__{data | socket: socket, buffer: MessageBuffer.new()}
         actions = [{:next_event, :internal, :establish}]
         {:next_state, :connected, data, actions}
 
@@ -170,6 +176,9 @@ defmodule Xander.ChainSync do
     actions = [{:reply, from, {:error, :disconnected}}]
     {:keep_state, data, actions}
   end
+
+  # Messages from a socket that was already closed.
+  def disconnected(:info, _message, _data), do: :keep_state_and_data
 
   def connected(
         :internal,
@@ -210,26 +219,10 @@ defmodule Xander.ChainSync do
     end
   end
 
-  # The catching_up state is when the client is catching up to the tip of the chain.
-  # In this state, it finds the intersection point and then starts reading the blocks
-  # until it reaches the tip of the chain - this happens when the client receives
-  # a msgAwaitReply response.
-  @spec catching_up(:internal, :find_intersection | :start_chain_sync, %Xander.ChainSync{
-          :transport => Transport.t(),
-          :socket => any()
-        }) ::
-          :keep_state_and_data
-          | {:keep_state,
-             %Xander.ChainSync{
-               :transport => Transport.t(),
-               :socket => any(),
-               :sync_from => any()
-             }, [{any(), any(), any()}, ...]}
-          | {:next_state, :disconnected | :new_blocks,
-             %Xander.ChainSync{:transport => Transport.t(), :socket => any()}}
-          | {:next_state, :disconnected,
-             %Xander.ChainSync{:transport => Transport.t(), :socket => any()},
-             [{:state_timeout, non_neg_integer(), :retry_connect}]}
+  # The catching_up state reads blocks synchronously, which is the fastest
+  # way to receive them while the node has blocks ready. It finds the
+  # intersection, then requests and reads blocks until the node replies with
+  # msgAwaitReply (or does not reply in time), and moves to new_blocks.
   def catching_up(
         :internal,
         :find_intersection,
@@ -254,425 +247,211 @@ defmodule Xander.ChainSync do
     end
   end
 
-  def catching_up(
-        :internal,
-        :start_chain_sync,
-        %__MODULE__{transport: transport, socket: socket, client_module: client_module} =
-          data
-      ) do
+  def catching_up(:internal, :start_chain_sync, %__MODULE__{} = data) do
     Logger.debug("starting chainsync")
 
-    emit_initial_next_message = fn transport, socket ->
-      with :ok <- Transport.send(transport, socket, Messages.next_request()),
-           {:ok, header_bytes} <- Transport.recv(transport, socket, 8, @recv_timeout),
-           # TODO: use Util.plex!
-           <<_timestamp::big-32, _mode::1, _protocol_id::15, payload_length::big-16>> <-
-             header_bytes,
-           {:ok, payload} <- Transport.recv(transport, socket, payload_length, @recv_timeout) do
-        CSResponse.decode(payload)
-      else
-        {:error, reason} ->
-          {:error, reason}
+    result =
+      with :ok <- request_next(data),
+           {:ok, message, data} <- recv_message(data) do
+        case message do
+          # The first reply after the intersection is found rolls back to the
+          # intersection point. There is nothing to undo, so it is not passed
+          # to the client.
+          %RollBackward{} -> sync(data)
+          message -> message |> handle_message(data) |> continue_sync()
+        end
       end
+
+    transition(result)
+  end
+
+  # Socket messages only arrive once the socket is in active mode, which is
+  # set when moving to new_blocks. Handle them as new_blocks does in case one
+  # is delivered before the transition.
+  def catching_up(:info, message, data), do: new_blocks(:info, message, data)
+
+  # The new_blocks state waits for the node to send the reply to the last
+  # msgRequestNext, with the socket in active mode. The node sends
+  # msgAwaitReply when it has no block ready yet, which happens at the tip of
+  # the chain but also while it is still syncing, so the reply can be either a
+  # new block at the tip or the next block of a chain still being caught up
+  # with. Once a block arrives, blocks are read synchronously again.
+  def new_blocks(:info, {tcp_or_ssl, socket, bytes}, %__MODULE__{socket: socket} = data)
+      when tcp_or_ssl in [:tcp, :ssl] do
+    Logger.debug("handling socket data")
+
+    data = %__MODULE__{data | buffer: MessageBuffer.append(data.buffer, bytes)}
+
+    data
+    |> handle_buffered_messages()
+    |> transition()
+  end
+
+  def new_blocks(:info, {tcp_or_ssl_closed, socket}, %__MODULE__{socket: socket} = data)
+      when tcp_or_ssl_closed in [:tcp_closed, :ssl_closed] do
+    Logger.warning("Connection to the node was closed")
+    disconnect_and_retry(data)
+  end
+
+  def new_blocks(:info, {tcp_or_ssl_error, socket, reason}, %__MODULE__{socket: socket} = data)
+      when tcp_or_ssl_error in [:tcp_error, :ssl_error] do
+    Logger.error("Socket error: #{inspect(reason)}")
+    disconnect_and_retry(data)
+  end
+
+  # Messages from a socket that was already closed.
+  def new_blocks(:info, _message, _data), do: :keep_state_and_data
+
+  # Handles the messages already in the buffer. Returns :wait when the reply
+  # to the last msgRequestNext has not fully arrived yet.
+  defp handle_buffered_messages(%__MODULE__{} = data) do
+    case MessageBuffer.next_message(data.buffer) do
+      {:incomplete, buffer} ->
+        {:wait, %__MODULE__{data | buffer: buffer}}
+
+      {:ok, %AwaitReply{}, buffer} ->
+        # The reply to the request comes in a later message.
+        handle_buffered_messages(%__MODULE__{data | buffer: buffer})
+
+      {:ok, message, buffer} ->
+        message
+        |> handle_message(%__MODULE__{data | buffer: buffer})
+        |> continue_sync()
+
+      {:error, reason} ->
+        {:error, {:invalid_message, reason}, data}
     end
+  end
 
-    case emit_initial_next_message.(transport, socket) do
-      {:ok, %RollBackward{}} ->
-        :ok = Transport.send(transport, socket, Messages.next_request())
+  # Requests the next block and handles the replies until the node has no
+  # block ready.
+  defp sync(data) do
+    with :ok <- request_next(data),
+         {:ok, message, data} <- recv_message(data) do
+      message
+      |> handle_message(data)
+      |> continue_sync()
+    end
+  end
 
-        # Read the next message
-        case read_until_sync(transport, socket, client_module, data.state) do
-          {:ok, client_state} ->
-            {:next_state, :new_blocks, %{data | state: client_state}}
+  defp continue_sync({:next_block, data}), do: sync(data)
+  defp continue_sync(result), do: result
 
-          {:next_state, :disconnected, client_state} ->
-            {:next_state, :disconnected, %{data | state: client_state}}
+  # Handles the reply to a msgRequestNext. Returns:
+  #
+  #   * {:next_block, data} when the client asked for the next block
+  #   * {:wait, data} when the node has no block ready yet
+  #   * {:close, data} when the client asked to close the connection
+  #   * {:error, reason, data} when the message was not expected
+  defp handle_message(%AwaitReply{}, data) do
+    Logger.debug("Awaiting reply")
+    {:wait, data}
+  end
 
-          _ ->
-            {:next_state, :new_blocks, data}
+  defp handle_message(%RollForward{header: header}, %__MODULE__{} = data) do
+    case data.client_module.handle_block(block_info(header), data.state) do
+      {:ok, :next_block, state} -> {:next_block, %__MODULE__{data | state: state}}
+      {:close, state} -> {:close, %__MODULE__{data | state: state}}
+    end
+  end
+
+  defp handle_message(%RollBackward{point: point}, %__MODULE__{} = data) do
+    Logger.debug("Calling client_module.handle_rollback with #{inspect(point)}")
+
+    rollback = %{slot_number: Map.get(point, :slot_number), block_hash: Map.get(point, :hash)}
+
+    case data.client_module.handle_rollback(rollback, data.state) do
+      {:ok, :next_block, state} -> {:next_block, %__MODULE__{data | state: state}}
+      {:ok, :stop} -> {:close, data}
+    end
+  end
+
+  defp handle_message(message, data), do: {:error, {:unexpected_message, message}, data}
+
+  defp request_next(%__MODULE__{transport: transport, socket: socket} = data) do
+    case Transport.send(transport, socket, Messages.next_request()) do
+      :ok -> :ok
+      {:error, reason} -> {:error, reason, data}
+    end
+  end
+
+  # Reads from the socket until the buffer holds a complete message.
+  defp recv_message(%__MODULE__{transport: transport, socket: socket, buffer: buffer} = data) do
+    case MessageBuffer.next_message(buffer) do
+      {:ok, message, buffer} ->
+        {:ok, message, %__MODULE__{data | buffer: buffer}}
+
+      {:incomplete, buffer} ->
+        case Transport.recv(transport, socket, 0, @recv_timeout) do
+          {:ok, bytes} ->
+            recv_message(%__MODULE__{data | buffer: MessageBuffer.append(buffer, bytes)})
+
+          {:error, reason} ->
+            {:error, reason, data}
         end
 
-      {:ok, %AwaitReply{}} ->
-        :ok = Transport.setopts(transport, socket, active: :once)
+      {:error, reason} ->
+        {:error, {:invalid_message, reason}, data}
+    end
+  end
+
+  # Moves to the state that follows the handling of the node's replies.
+  defp transition({:wait, data}), do: wait_for_reply(data)
+
+  # The node did not reply in time. The request is still pending, so its
+  # reply is waited for with the socket in active mode.
+  defp transition({:error, :timeout, data}) do
+    Logger.debug("No reply from the node yet, waiting for it")
+    wait_for_reply(data)
+  end
+
+  defp transition({:close, %__MODULE__{transport: transport, socket: socket} = data}) do
+    Logger.debug("Disconnecting from node")
+    :ok = Transport.close(transport, socket)
+    {:next_state, :disconnected, %__MODULE__{data | socket: nil, buffer: MessageBuffer.new()}}
+  end
+
+  # The node sent a message that can't be decoded or isn't valid at this
+  # point of the protocol. Syncing again would fail at the same message, so
+  # the process stops.
+  defp transition({:error, {reason, _details} = error, %__MODULE__{} = data})
+       when reason in [:invalid_message, :unexpected_message] do
+    Logger.error("Stopping chain sync, could not handle message: #{inspect(error)}")
+    _ = Transport.close(data.transport, data.socket)
+    {:stop, error, %__MODULE__{data | socket: nil}}
+  end
+
+  defp transition({:error, reason, data}) do
+    Logger.error("Chain sync failed: #{inspect(reason)}")
+    disconnect_and_retry(data)
+  end
+
+  defp wait_for_reply(%__MODULE__{transport: transport, socket: socket} = data) do
+    case Transport.setopts(transport, socket, active: :once) do
+      :ok ->
         {:next_state, :new_blocks, data}
 
       {:error, reason} ->
-        Logger.warning("Error decoding payload: #{inspect(reason)}")
-        :keep_state_and_data
+        Logger.error("Could not set the socket to active mode: #{inspect(reason)}")
+        disconnect_and_retry(data)
     end
   end
 
-  # Handle socket messages that arrive during the race condition window
-  # between setting active mode and transitioning to new_blocks state
-  def catching_up(
-        :info,
-        {_tcp_or_ssl, socket, data},
-        %__MODULE__{
-          transport: transport,
-          # client: client,
-          socket: socket,
-          client_module: client_module,
-          state: client_state
-        } =
-          module_state
-      ) do
-    Logger.debug(
-      "Received socket message during catching_up state transition - handling gracefully"
-    )
-
-    %{payload: payload, size: payload_length} = Util.plex!(data)
-    remaining_payload_length = payload_length - byte_size(payload)
-
-    # This ensures that if the entire payload has been read sent in data,
-    # we don't try to read anymore.
-    read_remaining_payload = fn
-      current_payload, 0 ->
-        {:ok, current_payload}
-
-      current_payload, recv_payload_length ->
-        case Transport.recv(transport, socket, recv_payload_length, @recv_timeout) do
-          {:ok, additional_payload} ->
-            {:ok, current_payload <> additional_payload}
-
-          {:error, reason} ->
-            {:error, reason}
-        end
-    end
-
-    case read_remaining_payload.(payload, remaining_payload_length) do
-      {:ok, combined_payload} ->
-        Logger.debug("read payload during state transition")
-
-        case CSResponse.decode(combined_payload) do
-          {:ok, %AwaitReply{}} ->
-            # We're at the tip, transition to new_blocks and re-enable active mode
-            :ok = Transport.setopts(transport, socket, active: :once)
-            {:next_state, :new_blocks, module_state}
-
-          {:ok, %RollForward{header: header}} ->
-            Logger.debug("decoded block during transition")
-
-            case client_module.handle_block(
-                   %{
-                     era: header.era,
-                     block_number: header.block_number,
-                     size: header.block_body_size
-                   },
-                   client_state
-                 ) do
-              {:ok, :next_block, _new_state} ->
-                :ok = Transport.send(transport, socket, Messages.next_request())
-                :ok = Transport.setopts(transport, socket, active: :once)
-                :keep_state_and_data
-
-              {:close, _new_state} ->
-                Logger.debug("Disconnecting from node")
-                :ok = Transport.close(transport, socket)
-                {:next_state, :disconnected, module_state}
-            end
-
-          {:ok, %RollBackward{point: point}} ->
-            Logger.debug(
-              "Calling client_module.handle_rollback during transition with #{point.slot_number}, #{point.hash}"
-            )
-
-            case client_module.handle_rollback(
-                   %{
-                     slot_number: point.slot_number,
-                     block_hash: point.hash
-                   },
-                   client_state
-                 ) do
-              {:ok, :next_block, _new_state} ->
-                :ok = Transport.send(transport, socket, Messages.next_request())
-                :ok = Transport.setopts(transport, socket, active: :once)
-                :keep_state_and_data
-            end
-
-          {:error, _} ->
-            # If decoding fails, try to read another message
-            read_next_message_continue(
-              transport,
-              socket,
-              combined_payload,
-              client_module,
-              client_state
-            )
-
-            :ok = Transport.setopts(transport, socket, active: :once)
-            :keep_state_and_data
-
-          unknown_response ->
-            Logger.debug("Unknown message during transition: #{inspect(unknown_response)}")
-            :ok = Transport.setopts(transport, socket, active: :once)
-            :keep_state_and_data
-        end
-
-      {:error, reason} ->
-        Logger.debug("Failed to read payload during transition: #{inspect(reason)}")
-        :ok = Transport.setopts(transport, socket, active: :once)
-        :keep_state_and_data
-    end
-  end
-
-  # Handle socket close/error events during catching_up state
-  def catching_up(:info, {tcp_or_ssl_closed, _socket}, module_state)
-      when tcp_or_ssl_closed in [:tcp_closed, :ssl_closed] do
-    Logger.warning("Socket closed during catching_up state transition")
-    {:next_state, :disconnected, module_state}
-  end
-
-  def catching_up(:info, {tcp_or_ssl_error, _socket, reason}, module_state)
-      when tcp_or_ssl_error in [:tcp_error, :ssl_error] do
-    Logger.error("Socket error during catching_up state transition: #{inspect(reason)}")
-    {:next_state, :disconnected, module_state}
-  end
-
-  # The new_blocks state is when the client has caught up to the tip of the chain
-  # and passively receives new blocks from the node after msgAwaitReply responses.
-  def new_blocks(
-        :info,
-        {_tcp_or_ssl, socket, data},
-        %__MODULE__{
-          transport: transport,
-          socket: socket,
-          client_module: client_module,
-          state: state
-        } =
-          module_state
-      ) do
-    Logger.debug("handling new block")
-
-    %{payload: payload, size: payload_length} = Util.plex!(data)
-    remaining_payload_length = payload_length - byte_size(payload)
-
-    # This ensures that if the entire payload has been read sent in data,
-    # we don't try to read anymore.
-    read_remaining_payload = fn
-      current_payload, 0 ->
-        {:ok, current_payload}
-
-      current_payload, recv_payload_length ->
-        case Transport.recv(transport, socket, recv_payload_length, @recv_timeout) do
-          {:ok, additional_payload} ->
-            {:ok, current_payload <> additional_payload}
-
-          {:error, reason} ->
-            {:error, reason}
-        end
-    end
-
-    case read_remaining_payload.(payload, remaining_payload_length) do
-      {:ok, combined_payload} ->
-        Logger.debug("read payload on new block")
-
-        case CSResponse.decode(combined_payload) do
-          {:ok, %AwaitReply{}} ->
-            :ok = Transport.setopts(transport, socket, active: :once)
-            :keep_state_and_data
-
-          {:ok, %RollForward{header: header}} ->
-            Logger.debug("decoded block perfectly")
-
-            case client_module.handle_block(
-                   %{
-                     era: header.era,
-                     block_number: header.block_number,
-                     size: header.block_body_size
-                   },
-                   state
-                 ) do
-              {:ok, :next_block, new_state} ->
-                :ok = Transport.send(transport, socket, Messages.next_request())
-
-                {:ok, data} = Transport.recv(transport, socket, 8, @recv_timeout)
-                %{payload: payload, size: payload_length} = Util.plex!(data)
-                remaining_payload_length = payload_length - byte_size(payload)
-
-                {:ok, combined_payload} =
-                  read_remaining_payload.(payload, remaining_payload_length)
-
-                case CSResponse.decode(combined_payload) do
-                  {:ok, %AwaitReply{}} ->
-                    # Response should always be [1] msgAwaitReply
-                    :ok = Transport.setopts(transport, socket, active: :once)
-                    {:keep_state, %{module_state | state: new_state}}
-
-                  error ->
-                    Logger.warning("Error decoding next request: #{inspect(error)}")
-                    {:keep_state, %{module_state | state: new_state}}
-                end
-
-              {:close, new_state} ->
-                Logger.debug("Disconnecting from node")
-                :ok = Transport.close(transport, socket)
-                {:next_state, :disconnected, %{module_state | state: new_state}}
-            end
-
-          {:ok, %RollBackward{point: point}} ->
-            Logger.debug(
-              "Calling client_module.handle_rollback with #{point.slot_number}, #{point.hash}"
-            )
-
-            case client_module.handle_rollback(
-                   %{
-                     slot_number: point.slot_number,
-                     block_hash: point.hash
-                   },
-                   state
-                 ) do
-              {:ok, :next_block, new_state} ->
-                :ok = Transport.send(transport, socket, Messages.next_request())
-                :ok = Transport.setopts(transport, socket, active: :once)
-                {:keep_state, %{module_state | state: new_state}}
-
-              {:ok, :stop} ->
-                {:next_state, :disconnected, module_state}
-            end
-
-          {:error, _} ->
-            # If decoding fails, try to read another message
-            read_next_message_continue(
-              transport,
-              socket,
-              combined_payload,
-              client_module,
-              state
-            )
-
-            :keep_state_and_data
-
-          unknown_response ->
-            Logger.debug("Unknown message: #{inspect(unknown_response)}")
-            :keep_state_and_data
-        end
-
-      {:error, reason} ->
-        Logger.debug("Failed to read payload on new block: #{inspect(reason)}")
-        :keep_state_and_data
-    end
-  end
-
-  # Helper function to read the next message
-  defp read_until_sync(transport, socket, client_module, state) do
-    # Read the header (8 bytes)
-    case Transport.recv(transport, socket, 8, @recv_timeout) do
-      {:ok, header_bytes} ->
-        # TODO: use Util.plex!
-        <<_timestamp::big-32, _mode::1, _protocol_id::15, payload_length::big-16>> = header_bytes
-
-        case Transport.recv(transport, socket, payload_length, @recv_timeout) do
-          {:ok, payload} ->
-            case CSResponse.decode(payload) do
-              # When we receive a msgAwaitReply, this means we have reached
-              # the tip and are done with the sync.
-              {:ok, %AwaitReply{}} ->
-                Logger.debug("Awaiting reply")
-                # This is the base case of the recursion and the function no
-                # longer recurses. It sets the socket to active mode so that
-                # data ingestion continues from the "new_blocks" state.
-                # The state transition from the "catching up" state to
-                # "new_blocks" state occurs in the caller of this function.
-
-                # TODO: address race condition that takes place in case the
-                # node replies after socket is set to active but before the
-                # client has transitioned to the new state.
-                :ok = Transport.setopts(transport, socket, active: :once)
-                {:ok, state}
-
-              {:ok, %RollForward{header: header}} ->
-                # This is the callback from the client module
-                case client_module.handle_block(
-                       %{
-                         era: header.era,
-                         block_number: header.block_number,
-                         size: header.block_body_size
-                       },
-                       state
-                     ) do
-                  {:ok, :next_block, new_state} ->
-                    :ok = Transport.send(transport, socket, Messages.next_request())
-                    read_until_sync(transport, socket, client_module, new_state)
-
-                  {:close, new_state} ->
-                    Logger.debug("Disconnecting from node")
-                    :ok = Transport.close(transport, socket)
-                    {:next_state, :disconnected, new_state}
-                end
-
-              {:error, :incomplete_cbor_data} ->
-                # If decoding fails, try to read another message
-                read_next_message_continue(transport, socket, payload, client_module, state)
-            end
-
-          {:error, reason} ->
-            Logger.debug("Failed to read payload: #{inspect(reason)}")
-            {:error, reason}
-        end
-
-      {:error, reason} ->
-        Logger.debug("Failed to read header: #{inspect(reason)}")
-        {:error, reason}
-    end
-  end
-
-  # Helper function to continue reading if the first attempt fails
-  defp read_next_message_continue(transport, socket, first_payload, client_module, state) do
-    # Read another header
-    case Transport.recv(transport, socket, 8, @recv_timeout) do
-      {:ok, header_bytes} ->
-        # TODO: use Util.plex!
-        <<_timestamp::big-32, _mode::1, _protocol_id::15, payload_length::big-16>> = header_bytes
-
-        # Read another payload
-        case Transport.recv(transport, socket, payload_length, @recv_timeout) do
-          {:ok, second_payload} ->
-            # Combine the payloads and try to decode
-            combined_payload = first_payload <> second_payload
-
-            case CSResponse.decode(combined_payload) do
-              {:ok, %RollForward{header: header}} ->
-                case client_module.handle_block(
-                       %{
-                         era: header.era,
-                         block_number: header.block_number,
-                         size: header.block_body_size
-                       },
-                       state
-                     ) do
-                  {:ok, :next_block, new_state} ->
-                    :ok = Transport.send(transport, socket, Messages.next_request())
-                    read_until_sync(transport, socket, client_module, new_state)
-
-                  {:ok, :stop} ->
-                    :ok
-                end
-
-              {:error, :incomplete_cbor_data} ->
-                read_next_message_continue(
-                  transport,
-                  socket,
-                  combined_payload,
-                  client_module,
-                  state
-                )
-            end
-
-          {:error, reason} ->
-            Logger.debug("Failed to read second payload: #{inspect(reason)}")
-            {:error, reason}
-        end
-
-      {:error, reason} ->
-        Logger.debug("Failed to read second header: #{inspect(reason)}")
-        {:error, reason}
-    end
+  defp block_info(header) do
+    %{
+      era: header.era,
+      block_number: header.block_number,
+      size: header.block_body_size,
+      transactions: header.transactions
+    }
   end
 
   # The retry opens a new connection, with a new handshake and intersection.
   defp disconnect_and_retry(%__MODULE__{transport: transport, socket: socket} = data) do
     _ = Transport.close(transport, socket)
-    {:next_state, :disconnected, %__MODULE__{data | socket: nil}, [retry_connect_action()]}
+
+    {:next_state, :disconnected, %__MODULE__{data | socket: nil, buffer: MessageBuffer.new()},
+     [retry_connect_action()]}
   end
 
   defp retry_connect_action, do: {:state_timeout, @retry_connect_interval, :retry_connect}

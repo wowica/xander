@@ -2,6 +2,7 @@ defmodule Xander.ChainSync.Response do
   @moduledoc """
   This module is responsible for decoding CBOR responses and parsing them into Ouroboros-specific structs.
   """
+  alias Xander.ChainSync.Transaction
   alias Xander.Util
 
   require Logger
@@ -27,7 +28,13 @@ defmodule Xander.ChainSync.Response do
   end
 
   defmodule Header do
-    defstruct [:era, :block_body_size, :block_number, :bytes]
+    @moduledoc """
+    A block received in a msgRollForward message.
+
+    `:transactions` holds the decoded transactions of Conway blocks, and is
+    `nil` for the other eras.
+    """
+    defstruct [:era, :block_body_size, :block_number, :bytes, :transactions]
   end
 
   defmodule IntersectFound do
@@ -62,39 +69,65 @@ defmodule Xander.ChainSync.Response do
            | IntersectFound.t()}
           | {:error, any()}
   def decode(cbor_data) do
+    case decode_message(cbor_data) do
+      {:ok, message, _rest} -> {:ok, message}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc """
+  Decodes the first message of a CBOR payload, like `decode/1`, and also
+  returns the bytes that follow it.
+
+  Returns `{:error, :incomplete_cbor_data}` when the payload does not hold a
+  complete message yet.
+  """
+  @spec decode_message(cbor :: binary()) ::
+          {:ok,
+           AwaitReply.t()
+           | RollForward.t()
+           | RollBackward.t()
+           | IntersectFound.t(), binary()}
+          | {:error, any()}
+  def decode_message(cbor_data) do
     case CBOR.decode(cbor_data) do
-      {:ok, [1], _rest} ->
-        {:ok, %AwaitReply{}}
-
-      {:ok, [2, header, tip], _rest} ->
-        with {:ok, parsed_header} <- parse_header(header),
-             {:ok, parsed_tip} <- parse_block(tip) do
-          {:ok, %RollForward{header: parsed_header, tip: parsed_tip}}
-        end
-
-      {:ok, [3, point, tip], _rest} ->
-        with {:ok, parsed_point} <- parse_point(point),
-             {:ok, parsed_block} <- parse_block(tip) do
-          {:ok, %RollBackward{point: parsed_point, tip: parsed_block}}
-        end
-
-      {:ok, [5, point, tip], _rest} ->
-        with {:ok, parsed_point} <- parse_point(point),
-             {:ok, parsed_block} <- parse_block(tip) do
-          {:ok, %IntersectFound{point: parsed_point, tip: parsed_block}}
-        end
-
-      # msgIntersectNotFound: the node has none of the given points.
-      {:ok, [6, _tip], _rest} ->
-        {:error, :intersection_not_found}
-
-      {:ok, unknown_response, _rest} ->
-        Logger.warning("Unknown response: #{inspect(unknown_response)}")
-        {:error, :unknown_response}
+      {:ok, message, rest} ->
+        with {:ok, parsed} <- parse_message(message), do: {:ok, parsed, rest}
 
       {:error, _} ->
         {:error, :incomplete_cbor_data}
     end
+  end
+
+  defp parse_message([1]), do: {:ok, %AwaitReply{}}
+
+  defp parse_message([2, header, tip]) do
+    with {:ok, parsed_header} <- parse_header(header),
+         {:ok, parsed_tip} <- parse_block(tip) do
+      {:ok, %RollForward{header: parsed_header, tip: parsed_tip}}
+    end
+  end
+
+  defp parse_message([3, point, tip]) do
+    with {:ok, parsed_point} <- parse_point(point),
+         {:ok, parsed_block} <- parse_block(tip) do
+      {:ok, %RollBackward{point: parsed_point, tip: parsed_block}}
+    end
+  end
+
+  defp parse_message([5, point, tip]) do
+    with {:ok, parsed_point} <- parse_point(point),
+         {:ok, parsed_block} <- parse_block(tip) do
+      {:ok, %IntersectFound{point: parsed_point, tip: parsed_block}}
+    end
+  end
+
+  # msgIntersectNotFound: the node has none of the given points.
+  defp parse_message([6, _tip]), do: {:error, :intersection_not_found}
+
+  defp parse_message(unknown_response) do
+    Logger.warning("Unknown response: #{inspect(unknown_response)}")
+    {:error, :unknown_response}
   end
 
   # Parses a decoded CBOR header into a Header struct.
@@ -114,15 +147,21 @@ defmodule Xander.ChainSync.Response do
     with {:ok, [era_index, [[header_body | _] | _] | _], _rest}
          when is_map_key(@supported_eras, era_index) <- CBOR.decode(header_bytes),
          era = Map.fetch!(@supported_eras, era_index),
-         {:ok, block_number, block_body_size} <- parse_header_body(era, header_body) do
+         {:ok, block_number, block_body_size} <- parse_header_body(era, header_body),
+         {:ok, transactions} <- decode_transactions(era, header_bytes) do
       {:ok,
        %Header{
          era: era,
          block_number: block_number,
          block_body_size: block_body_size,
-         bytes: header_bytes
+         bytes: header_bytes,
+         transactions: transactions
        }}
     else
+      {:error, {:invalid_transactions, _reason} = error} ->
+        Logger.error("Could not decode block transactions: #{inspect(error)}")
+        {:error, error}
+
       {:error, reason} ->
         {:error, reason}
 
@@ -151,6 +190,16 @@ defmodule Xander.ChainSync.Response do
        do: {:ok, block_number, block_body_size}
 
   defp parse_header_body(_era, _header_body), do: :unsupported_header_body
+
+  # Transactions are only decoded for Conway blocks.
+  defp decode_transactions(:conway, block_bytes) do
+    case Transaction.decode_block(block_bytes) do
+      {:ok, transactions} -> {:ok, transactions}
+      {:error, reason} -> {:error, {:invalid_transactions, reason}}
+    end
+  end
+
+  defp decode_transactions(_era, _block_bytes), do: {:ok, nil}
 
   defp parse_block(block) do
     [[slot_number, block_payload], _block_height] = block

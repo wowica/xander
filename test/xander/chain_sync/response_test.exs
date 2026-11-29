@@ -30,7 +30,7 @@ defmodule Xander.ChainSync.ResponseTest do
 
       header_content = [
         7,
-        [[[block_number, 1, 2, 3, 4, 5, block_body_size, 7, 8, 9], []], []]
+        [[[block_number, 1, 2, 3, 4, 5, block_body_size, 7, 8, 9], []], [], [], %{}, []]
       ]
 
       header_bytes = CBOR.encode(header_content)
@@ -213,7 +213,7 @@ defmodule Xander.ChainSync.ResponseTest do
 
       header_content = [
         7,
-        [[[block_number, 1, 2, 3, 4, 5, block_body_size, 7, 8, 9], []], []]
+        [[[block_number, 1, 2, 3, 4, 5, block_body_size, 7, 8, 9], []], [], [], %{}, []]
       ]
 
       header_bytes = CBOR.encode(header_content)
@@ -318,6 +318,69 @@ defmodule Xander.ChainSync.ResponseTest do
                Response.decode(roll_forward_for_era(7, 2_000_000, 1234))
 
       assert %Header{era: :conway, block_number: 2_000_000, block_body_size: 1234} = header
+    end
+
+    test "decodes the transactions of a conway era block" do
+      tx_hash = :crypto.strong_rand_bytes(32)
+      address = <<0x60, 0::size(224)>>
+
+      body = %{
+        0 => %CBOR.Tag{tag: 258, value: [[%CBOR.Tag{tag: :bytes, value: tx_hash}, 2]]},
+        1 => [%{0 => %CBOR.Tag{tag: :bytes, value: address}, 1 => 1_000_000}],
+        2 => 0
+      }
+
+      header_bytes =
+        CBOR.encode([7, [[babbage_header_body(1, 1), []], [body], [], %{}, []]])
+
+      header = %CBOR.Tag{
+        tag: @encoded_cbor_data_tag,
+        value: %CBOR.Tag{tag: :bytes, value: header_bytes}
+      }
+
+      tip = [[1, %CBOR.Tag{tag: :bytes, value: :crypto.strong_rand_bytes(32)}], 1]
+
+      assert {:ok, %RollForward{header: %Header{era: :conway, transactions: [tx]}}} =
+               Response.decode(CBOR.encode([2, header, tip]))
+
+      assert %Xander.ChainSync.Transaction{valid?: true, inputs: [input], outputs: [output]} = tx
+      assert input.tx_hash == Base.encode16(tx_hash, case: :lower)
+      assert input.index == 2
+      assert output.address == Xander.Address.encode(address)
+      assert output.value == %{lovelace: 1_000_000, assets: %{}}
+    end
+
+    test "conway era blocks without transactions have an empty list of transactions" do
+      assert {:ok, %RollForward{header: %Header{transactions: []}}} =
+               Response.decode(roll_forward_for_era(7, 1, 1))
+    end
+
+    test "does not decode the transactions of alonzo and babbage era blocks" do
+      assert {:ok, %RollForward{header: %Header{era: :babbage, transactions: nil}}} =
+               Response.decode(roll_forward_for_era(6, 1, 1))
+
+      assert {:ok, %RollForward{header: %Header{era: :alonzo, transactions: nil}}} =
+               Response.decode(alonzo_roll_forward(1, 1))
+    end
+
+    test "returns an error for a conway era block with a malformed transaction body" do
+      header_bytes =
+        CBOR.encode([7, [[babbage_header_body(1, 1), []], [%{2 => 0}], [], %{}, []]])
+
+      header = %CBOR.Tag{
+        tag: @encoded_cbor_data_tag,
+        value: %CBOR.Tag{tag: :bytes, value: header_bytes}
+      }
+
+      tip = [[1, %CBOR.Tag{tag: :bytes, value: :crypto.strong_rand_bytes(32)}], 1]
+
+      log =
+        capture_log(fn ->
+          assert {:error, {:invalid_transactions, {:invalid_transaction_body, 0}}} =
+                   Response.decode(CBOR.encode([2, header, tip]))
+        end)
+
+      assert log =~ "Could not decode block transactions"
     end
 
     test "rejects babbage and conway era blocks with a header body that has too few fields" do

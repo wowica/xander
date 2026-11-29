@@ -113,7 +113,7 @@ defmodule Xander.ChainSyncTest do
   defp build_roll_forward_response(block_number, block_body_size, tip_slot \\ 150_000_000) do
     header_content = [
       7,
-      [[[block_number, 1, 2, 3, 4, 5, block_body_size, 7, 8, 9], []], []]
+      [[[block_number, 1, 2, 3, 4, 5, block_body_size, 7, 8, 9], []], [], [], %{}, []]
     ]
 
     header_bytes = CBOR.encode(header_content)
@@ -424,13 +424,29 @@ defmodule Xander.ChainSyncTest do
 
   # Serves queued binaries in order, honoring the requested length, so that
   # header (8 bytes) and payload reads behave like a real socket.
+  #
+  # Set :recv_chunk_size to return at most that many bytes for each read of
+  # any length (length 0), and :recv_empty_error to choose the error returned
+  # once the queue is empty.
   defmodule QueuedRecvClient do
-    def send(_socket, _data), do: :ok
+    def send(_socket, data) do
+      Kernel.send(self(), {:sent, data})
+      :ok
+    end
+
+    def close(_socket), do: :ok
 
     def recv(_socket, length, _timeout) do
+      chunk_size = Process.get(:recv_chunk_size)
+
       case Process.get(:queued_recv, <<>>) do
         <<>> ->
-          {:error, :no_more_responses}
+          {:error, Process.get(:recv_empty_error, :no_more_responses)}
+
+        buffer when length == 0 and is_integer(chunk_size) and byte_size(buffer) > chunk_size ->
+          <<chunk::binary-size(^chunk_size), rest::binary>> = buffer
+          Process.put(:queued_recv, rest)
+          {:ok, chunk}
 
         buffer when length == 0 ->
           Process.put(:queued_recv, <<>>)
@@ -566,14 +582,16 @@ defmodule Xander.ChainSyncTest do
       assert {:next_state, :new_blocks, ^data} =
                ChainSync.catching_up(:internal, :start_chain_sync, data)
 
-      assert_received {:block_received, %{era: :conway, block_number: 13_012, size: 4}}
+      assert_received {:block_received,
+                       %{era: :conway, block_number: 13_012, size: 4, transactions: []}}
+
       assert_received {:setopts, [active: :once]}
     end
   end
 
   describe "catching_up/3 socket message handling" do
     @tag capture_log: true
-    test "handles tcp_closed during state transition" do
+    test "reconnects on tcp_closed during state transition" do
       data = %ChainSync{
         client_module: TestHandler,
         transport: test_transport(),
@@ -582,11 +600,13 @@ defmodule Xander.ChainSyncTest do
       }
 
       result = ChainSync.catching_up(:info, {:tcp_closed, data.socket}, data)
-      assert {:next_state, :disconnected, ^data} = result
+
+      assert {:next_state, :disconnected, %ChainSync{socket: nil},
+              [{:state_timeout, 5_000, :retry_connect}]} = result
     end
 
     @tag capture_log: true
-    test "handles ssl_closed during state transition" do
+    test "reconnects on ssl_closed during state transition" do
       data = %ChainSync{
         client_module: TestHandler,
         transport: test_transport(),
@@ -595,7 +615,260 @@ defmodule Xander.ChainSyncTest do
       }
 
       result = ChainSync.catching_up(:info, {:ssl_closed, data.socket}, data)
-      assert {:next_state, :disconnected, ^data} = result
+
+      assert {:next_state, :disconnected, %ChainSync{socket: nil},
+              [{:state_timeout, 5_000, :retry_connect}]} = result
+    end
+  end
+
+  defmodule CountingHandler do
+    use Xander.ChainSync
+
+    @impl Xander.ChainSync
+    def handle_block(block, state) do
+      send(state.test_pid, {:block_received, block})
+      {:ok, :next_block, %{state | count: state.count + 1}}
+    end
+
+    @impl Xander.ChainSync
+    def handle_rollback(point, state) do
+      send(state.test_pid, {:rollback_received, point})
+      {:ok, :next_block, state}
+    end
+  end
+
+  defp queued_data(client_module \\ CountingHandler) do
+    transport = %Transport{
+      test_transport()
+      | client: QueuedRecvClient,
+        setopts_module: RecordingSetoptsModule
+    }
+
+    %ChainSync{
+      client_module: client_module,
+      transport: transport,
+      socket: make_ref(),
+      state: %{test_pid: self(), count: 0}
+    }
+  end
+
+  # msgRequestNext
+  defp next_request, do: CBOR.encode([0])
+
+  # Payloads of the messages sent to the node, without the multiplexer header
+  # (which holds a timestamp).
+  defp sent_requests do
+    receive do
+      {:sent, <<_header::binary-size(8), payload::binary>>} -> [payload | sent_requests()]
+    after
+      0 -> []
+    end
+  end
+
+  # Splits a multiplexed message into multiplexer segments of at most
+  # segment_size payload bytes.
+  defp split_into_segments(message, segment_size) do
+    <<_header::binary-size(8), payload::binary>> = message
+
+    payload
+    |> chunk_binary(segment_size)
+    |> Enum.map_join(&wrap_in_multiplexer(&1, 5))
+  end
+
+  defp chunk_binary(binary, size) when byte_size(binary) <= size, do: [binary]
+
+  defp chunk_binary(binary, size) do
+    <<chunk::binary-size(^size), rest::binary>> = binary
+    [chunk | chunk_binary(rest, size)]
+  end
+
+  describe "catching_up/3 :start_chain_sync reading blocks" do
+    test "reads blocks split across multiplexer segments and socket reads" do
+      Process.put(
+        :queued_recv,
+        build_roll_backward_origin_response() <>
+          split_into_segments(build_roll_forward_response(1, 4), 10) <>
+          build_roll_forward_response(2, 4) <>
+          build_await_reply_response()
+      )
+
+      # Reads end in the middle of segment headers and payloads.
+      Process.put(:recv_chunk_size, 7)
+
+      assert {:next_state, :new_blocks, data} =
+               ChainSync.catching_up(:internal, :start_chain_sync, queued_data())
+
+      assert_received {:block_received, %{block_number: 1}}
+      assert_received {:block_received, %{block_number: 2}}
+      assert data.state.count == 2
+      assert_received {:setopts, [active: :once]}
+    end
+
+    test "keeps the client state up to date" do
+      Process.put(
+        :queued_recv,
+        build_roll_backward_origin_response() <>
+          build_roll_forward_response(1, 4) <>
+          build_roll_forward_response(2, 4) <>
+          build_await_reply_response()
+      )
+
+      assert {:next_state, :new_blocks, %ChainSync{state: %{count: 2}}} =
+               ChainSync.catching_up(:internal, :start_chain_sync, queued_data())
+    end
+
+    test "waits in active mode for a reply that does not arrive in time" do
+      Process.put(
+        :queued_recv,
+        build_roll_backward_origin_response() <> build_roll_forward_response(1, 4)
+      )
+
+      Process.put(:recv_empty_error, :timeout)
+
+      assert {:next_state, :new_blocks, data} =
+               ChainSync.catching_up(:internal, :start_chain_sync, queued_data())
+
+      assert data.socket != nil
+      assert data.state.count == 1
+      assert_received {:setopts, [active: :once]}
+
+      # The reply to the pending request arrives later.
+      Process.put(:queued_recv, build_await_reply_response())
+
+      assert {:next_state, :new_blocks, data} =
+               ChainSync.new_blocks(
+                 :info,
+                 {:tcp, data.socket, build_roll_forward_response(2, 4)},
+                 data
+               )
+
+      assert_received {:block_received, %{block_number: 2}}
+      assert data.state.count == 2
+    end
+
+    test "stops when a block can't be decoded" do
+      unknown_message = wrap_in_multiplexer(CBOR.encode([99]), 5)
+      Process.put(:queued_recv, build_roll_backward_origin_response() <> unknown_message)
+
+      log =
+        capture_log(fn ->
+          assert {:stop, {:invalid_message, :unknown_response}, %ChainSync{socket: nil}} =
+                   ChainSync.catching_up(:internal, :start_chain_sync, queued_data())
+        end)
+
+      assert log =~ "Stopping chain sync"
+    end
+  end
+
+  describe "new_blocks/3" do
+    # The node answers msgRequestNext with msgAwaitReply whenever it has no
+    # block ready, not only at the tip of the chain. The blocks that follow
+    # then arrive one after the other.
+    test "keeps syncing when the node is not at the tip after a msgAwaitReply" do
+      Process.put(
+        :queued_recv,
+        build_roll_forward_response(2, 4) <>
+          build_roll_forward_response(3, 4) <>
+          build_await_reply_response()
+      )
+
+      data = queued_data()
+
+      assert {:next_state, :new_blocks, data} =
+               ChainSync.new_blocks(
+                 :info,
+                 {:tcp, data.socket, build_roll_forward_response(1, 4)},
+                 data
+               )
+
+      for block_number <- 1..3 do
+        assert_received {:block_received, %{block_number: ^block_number}}
+      end
+
+      assert data.state.count == 3
+      assert sent_requests() == List.duplicate(next_request(), 3)
+      assert_received {:setopts, [active: :once]}
+    end
+
+    test "waits for the rest of a message split across socket reads" do
+      data = queued_data()
+      message = build_roll_forward_response(7, 4)
+      <<first::binary-size(5), second::binary-size(20), third::binary>> = message
+
+      assert {:next_state, :new_blocks, data} =
+               ChainSync.new_blocks(:info, {:tcp, data.socket, first}, data)
+
+      assert {:next_state, :new_blocks, data} =
+               ChainSync.new_blocks(:info, {:tcp, data.socket, second}, data)
+
+      refute_received {:block_received, _}
+      assert_received {:setopts, [active: :once]}
+      assert_received {:setopts, [active: :once]}
+
+      Process.put(:queued_recv, build_await_reply_response())
+
+      assert {:next_state, :new_blocks, data} =
+               ChainSync.new_blocks(:info, {:tcp, data.socket, third}, data)
+
+      assert_received {:block_received, %{block_number: 7}}
+      assert data.state.count == 1
+    end
+
+    test "handles a msgAwaitReply and the block that follows it in the same read" do
+      Process.put(:queued_recv, build_await_reply_response())
+      data = queued_data()
+      bytes = build_await_reply_response() <> build_roll_forward_response(5, 4)
+
+      assert {:next_state, :new_blocks, data} =
+               ChainSync.new_blocks(:info, {:tcp, data.socket, bytes}, data)
+
+      assert_received {:block_received, %{block_number: 5}}
+      assert data.state.count == 1
+    end
+
+    test "passes rollbacks to the client and requests the next block" do
+      Process.put(:queued_recv, build_await_reply_response())
+      data = queued_data()
+      block_bytes = :crypto.strong_rand_bytes(32)
+      rollback = build_roll_backward_response(100_000, block_bytes)
+
+      assert {:next_state, :new_blocks, _data} =
+               ChainSync.new_blocks(:info, {:ssl, data.socket, rollback}, data)
+
+      block_hash = Base.encode16(block_bytes, case: :lower)
+      assert_received {:rollback_received, %{slot_number: 100_000, block_hash: ^block_hash}}
+      assert sent_requests() == [next_request()]
+      assert_received {:setopts, [active: :once]}
+    end
+
+    test "closes the connection when the client returns :close" do
+      data = %ChainSync{queued_data(CloseAfterBlockHandler) | state: [test_pid: self()]}
+
+      assert {:next_state, :disconnected, %ChainSync{socket: nil}} =
+               ChainSync.new_blocks(
+                 :info,
+                 {:tcp, data.socket, build_roll_forward_response(1, 4)},
+                 data
+               )
+
+      assert_received {:block_received, %{block_number: 1}}
+      assert sent_requests() == []
+    end
+
+    @tag capture_log: true
+    test "reconnects when the connection is closed" do
+      data = queued_data()
+
+      assert {:next_state, :disconnected, %ChainSync{socket: nil},
+              [{:state_timeout, 5_000, :retry_connect}]} =
+               ChainSync.new_blocks(:info, {:tcp_closed, data.socket}, data)
+    end
+
+    test "ignores messages from a previous socket" do
+      data = queued_data()
+
+      assert :keep_state_and_data =
+               ChainSync.new_blocks(:info, {:tcp, make_ref(), <<1, 2, 3>>}, data)
     end
   end
 

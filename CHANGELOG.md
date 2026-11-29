@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Xander.ChainSync` decodes the transactions of Conway era blocks. Blocks
+passed to `handle_block/2` now include a `:transactions` key with a list of
+`Xander.ChainSync.Transaction` structs (`nil` for Alonzo and Babbage blocks).
+Each transaction has its hash, whether it is valid, the inputs it spends, its
+outputs (address and value, including native assets), its collateral inputs
+and its collateral return output. `Xander.ChainSync.Transaction.consumed_inputs/1`
+and `produced_outputs/1` return what a transaction spends and creates
+depending on whether it is valid, which can be used to track address
+balances. `run_chain_sync.exs` displays this information for each Conway block.
+- `Xander.Address` module to encode raw address bytes as Bech32 (Shelley) or
+Base58 (Byron) strings.
 - `Xander.ChainSync` support for Alonzo era blocks. Use `sync_from: :alonzo`
 to sync from the start of the Alonzo era (currently supported on the mainnet
 and preview networks). On preview, which starts in the Alonzo era, this syncs
@@ -43,6 +54,26 @@ transport-specific logic.
 - Refactored `Xander.ChainSync` to use the new `Xander.Transport` module.
 
 ### Fixed
+
+- Fix `Xander.ChainSync` stalling, and dropping a block, when the node replies
+to msgRequestNext with msgAwaitReply before reaching the tip of the chain.
+Nodes send msgAwaitReply whenever they have no block ready (Dingo does so
+while its ledger is behind), and the blocks that follow then arrive
+right away. ChainSync now keeps requesting and reading blocks after any
+msgAwaitReply, instead of expecting another msgAwaitReply after each block.
+Other fixes to how messages from the node are read:
+  - Bytes received from the node are kept until they form a complete message,
+  so messages split across socket reads or multiplexer segments, and reads that
+  hold more than one message, are handled without losing data.
+  - A reply that takes longer than the receive timeout no longer stalls the
+  sync. It is waited for with the socket in active mode.
+  - The client state returned by `handle_block/2` and `handle_rollback/2` is
+  no longer lost when blocks are received during the move to the
+  `new_blocks` state or are split across several reads.
+  - The connection is opened again when the node closes it, instead of staying
+  disconnected.
+  - A message that can't be decoded stops the process with
+  `{:invalid_message, reason}`, instead of crashing or waiting for more data.
 
 - Fix `Xander.ChainSync` accepting Babbage and Conway block headers with the
 wrong number of header body fields. A malformed header could give the wrong
