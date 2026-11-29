@@ -191,6 +191,22 @@ defmodule Xander.ChainSyncTest do
     wrap_in_multiplexer(cbor_payload, 5)
   end
 
+  defp build_intersect_not_found_response(tip_slot \\ 150_000_000) do
+    tip = [[tip_slot, %CBOR.Tag{tag: :bytes, value: :crypto.strong_rand_bytes(32)}], 200]
+    cbor_payload = CBOR.encode([6, tip])
+    wrap_in_multiplexer(cbor_payload, 5)
+  end
+
+  defmodule RecordingCloseClient do
+    defdelegate send(socket, data), to: Xander.ChainSyncTest.TestClient
+    defdelegate recv(socket, length, timeout), to: Xander.ChainSyncTest.TestClient
+
+    def close(socket) do
+      Kernel.send(self(), {:closed, socket})
+      :ok
+    end
+  end
+
   defp wrap_in_multiplexer(cbor_payload, protocol_id) do
     timestamp = <<0, 0, 0, 0>>
     mode_and_protocol = <<0::1, protocol_id::15>>
@@ -259,7 +275,7 @@ defmodule Xander.ChainSyncTest do
       assert [{:next_event, :internal, :establish}] = actions
     end
 
-    test "stays in disconnected state on connection error" do
+    test "schedules a connection retry on connection error" do
       defmodule FailingClient do
         def connect(_address, _port, _opts) do
           {:error, :econnrefused}
@@ -284,10 +300,21 @@ defmodule Xander.ChainSyncTest do
       log =
         capture_log(fn ->
           result = ChainSync.disconnected(:internal, :connect, data)
-          assert {:next_state, :disconnected, ^data} = result
+          assert {:keep_state, ^data, [{:state_timeout, 5_000, :retry_connect}]} = result
         end)
 
       assert log =~ "Error reaching socket"
+    end
+
+    test "connects again when the retry timeout fires" do
+      data = %ChainSync{
+        client_module: TestHandler,
+        transport: test_transport(),
+        network: :mainnet
+      }
+
+      assert {:keep_state, ^data, [{:next_event, :internal, :connect}]} =
+               ChainSync.disconnected(:state_timeout, :retry_connect, data)
     end
 
     test "returns error when called with call event" do
@@ -404,6 +431,75 @@ defmodule Xander.ChainSyncTest do
     def setopts(_socket, opts) do
       send(self(), {:setopts, opts})
       :ok
+    end
+  end
+
+  describe "connected/3" do
+    test "closes the socket and schedules a retry when the handshake fails" do
+      socket = {:test_error, :timeout}
+
+      data = %ChainSync{
+        client_module: TestHandler,
+        transport: %Transport{test_transport() | client: RecordingCloseClient},
+        socket: socket,
+        network: :mainnet
+      }
+
+      log =
+        capture_log(fn ->
+          assert {:next_state, :disconnected, %ChainSync{socket: nil},
+                  [{:state_timeout, 5_000, :retry_connect}]} =
+                   ChainSync.connected(:internal, :establish, data)
+        end)
+
+      assert log =~ "Error establishing handshake"
+      assert_received {:closed, ^socket}
+    end
+  end
+
+  describe "catching_up/3 :find_intersection" do
+    test "closes the socket and schedules a retry when the intersection is not found" do
+      socket = {:test_response, build_intersect_not_found_response()}
+
+      data = %ChainSync{
+        client_module: TestHandler,
+        transport: %Transport{test_transport() | client: RecordingCloseClient},
+        socket: socket,
+        network: :mainnet,
+        sync_from: {100_000, String.duplicate("ab", 32)}
+      }
+
+      log =
+        capture_log(fn ->
+          assert {:next_state, :disconnected, %ChainSync{socket: nil},
+                  [{:state_timeout, 5_000, :retry_connect}]} =
+                   ChainSync.catching_up(:internal, :find_intersection, data)
+        end)
+
+      assert log =~ "Find intersection failed: :intersection_not_found"
+      assert_received {:closed, ^socket}
+    end
+
+    test "closes the socket and schedules a retry when the node does not reply" do
+      socket = {:test_error, :timeout}
+
+      data = %ChainSync{
+        client_module: TestHandler,
+        transport: %Transport{test_transport() | client: RecordingCloseClient},
+        socket: socket,
+        network: :mainnet,
+        sync_from: :conway
+      }
+
+      log =
+        capture_log(fn ->
+          assert {:next_state, :disconnected, %ChainSync{socket: nil},
+                  [{:state_timeout, 5_000, :retry_connect}]} =
+                   ChainSync.catching_up(:internal, :find_intersection, data)
+        end)
+
+      assert log =~ "Find intersection failed: :timeout"
+      assert_received {:closed, ^socket}
     end
   end
 

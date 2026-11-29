@@ -38,6 +38,12 @@ transport-specific logic.
 
 ### Fixed
 
+- Fix `Xander.ChainSync` staying in the `disconnected` state forever, with
+the socket open, when the connection, the handshake or the intersection
+fails. It now closes the socket and connects again after 5 seconds, like
+`Xander.Query`. A `msgIntersectNotFound` reply no longer logs an
+"Unknown response" warning.
+
 - Fix `Xander.ChainSync` passing its internal struct instead of the client
 state to `handle_block/2` while catching up to the tip.
 

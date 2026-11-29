@@ -167,6 +167,18 @@ defmodule Xander.ChainSync.ResponseTest do
              } = parsed_tip
     end
 
+    test "returns intersection_not_found error for msgIntersectNotFound without a warning" do
+      tip = [[150_000_000, %CBOR.Tag{tag: :bytes, value: :crypto.strong_rand_bytes(32)}], 400]
+      cbor_data = CBOR.encode([6, tip])
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:error, :intersection_not_found} = Response.decode(cbor_data)
+        end)
+
+      refute log =~ "Unknown response"
+    end
+
     test "returns error for unknown response type" do
       cbor_data = CBOR.encode([99, "some", "data"])
 
