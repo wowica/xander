@@ -44,6 +44,12 @@ transport-specific logic.
 
 ### Fixed
 
+- Fix `Xander.ChainSync` accepting Babbage and Conway block headers with the
+wrong number of header body fields. A malformed header could give the wrong
+field as the block body size. The header body must now have exactly 10
+fields, and a header with a different number of fields returns
+`{:error, :unsupported_era}`.
+
 - Fix `Xander.ChainSync` staying in the `disconnected` state forever, with
 the socket open, when the connection, the handshake or the intersection
 fails. It now closes the socket and connects again after 5 seconds, like

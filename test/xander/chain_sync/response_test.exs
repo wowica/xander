@@ -30,7 +30,7 @@ defmodule Xander.ChainSync.ResponseTest do
 
       header_content = [
         7,
-        [[[block_number, 1, 2, 3, 4, 5, block_body_size, 7, 8], []], []]
+        [[[block_number, 1, 2, 3, 4, 5, block_body_size, 7, 8, 9], []], []]
       ]
 
       header_bytes = CBOR.encode(header_content)
@@ -213,7 +213,7 @@ defmodule Xander.ChainSync.ResponseTest do
 
       header_content = [
         7,
-        [[[block_number, 1, 2, 3, 4, 5, block_body_size, 7, 8], []], []]
+        [[[block_number, 1, 2, 3, 4, 5, block_body_size, 7, 8, 9], []], []]
       ]
 
       header_bytes = CBOR.encode(header_content)
@@ -264,12 +264,8 @@ defmodule Xander.ChainSync.ResponseTest do
   end
 
   describe "era-aware header parsing" do
-    defp roll_forward_for_era(era_index, block_number, block_body_size) do
-      header_bytes =
-        CBOR.encode([
-          era_index,
-          [[[block_number, 1, 2, 3, 4, 5, block_body_size, 7, 8, 9], []], [], [], %{}, []]
-        ])
+    defp roll_forward(era_index, header_body) do
+      header_bytes = CBOR.encode([era_index, [[header_body, []], [], [], %{}, []]])
 
       header = %CBOR.Tag{
         tag: @encoded_cbor_data_tag,
@@ -279,20 +275,20 @@ defmodule Xander.ChainSync.ResponseTest do
       tip = [[1, %CBOR.Tag{tag: :bytes, value: :crypto.strong_rand_bytes(32)}], 1]
       CBOR.encode([2, header, tip])
     end
+
+    # Babbage and Conway use the 10-field header body, with block_body_size at index 6.
+    defp babbage_header_body(block_number, block_body_size),
+      do: [block_number, 1, 2, 3, 4, 5, block_body_size, 7, 8, 9]
 
     # Alonzo uses the 15-field Shelley header body, with block_body_size at index 7.
-    defp alonzo_roll_forward(block_number, block_body_size) do
-      header_body = [block_number, 1, 2, 3, 4, 5, 6, block_body_size, 8, 9, 10, 11, 12, 6, 0]
-      header_bytes = CBOR.encode([5, [[header_body, []], [], [], %{}, []]])
+    defp alonzo_header_body(block_number, block_body_size),
+      do: [block_number, 1, 2, 3, 4, 5, 6, block_body_size, 8, 9, 10, 11, 12, 6, 0]
 
-      header = %CBOR.Tag{
-        tag: @encoded_cbor_data_tag,
-        value: %CBOR.Tag{tag: :bytes, value: header_bytes}
-      }
+    defp roll_forward_for_era(era_index, block_number, block_body_size),
+      do: roll_forward(era_index, babbage_header_body(block_number, block_body_size))
 
-      tip = [[1, %CBOR.Tag{tag: :bytes, value: :crypto.strong_rand_bytes(32)}], 1]
-      CBOR.encode([2, header, tip])
-    end
+    defp alonzo_roll_forward(block_number, block_body_size),
+      do: roll_forward(5, alonzo_header_body(block_number, block_body_size))
 
     test "decodes an alonzo era block (era index 5)" do
       assert {:ok, %RollForward{header: header}} =
@@ -322,6 +318,46 @@ defmodule Xander.ChainSync.ResponseTest do
                Response.decode(roll_forward_for_era(7, 2_000_000, 1234))
 
       assert %Header{era: :conway, block_number: 2_000_000, block_body_size: 1234} = header
+    end
+
+    test "rejects babbage and conway era blocks with a header body that has too few fields" do
+      header_body = Enum.drop(babbage_header_body(1, 1), -1)
+
+      log =
+        capture_log(fn ->
+          for era_index <- [6, 7] do
+            assert {:error, :unsupported_era} =
+                     Response.decode(roll_forward(era_index, header_body))
+          end
+        end)
+
+      assert log =~ "Could not parse block"
+    end
+
+    test "rejects babbage and conway era blocks with a header body that has too many fields" do
+      header_body = babbage_header_body(1, 1) ++ [10]
+
+      log =
+        capture_log(fn ->
+          for era_index <- [6, 7] do
+            assert {:error, :unsupported_era} =
+                     Response.decode(roll_forward(era_index, header_body))
+          end
+        end)
+
+      assert log =~ "Could not parse block"
+    end
+
+    test "rejects babbage and conway era blocks with an alonzo header body" do
+      log =
+        capture_log(fn ->
+          for era_index <- [6, 7] do
+            assert {:error, :unsupported_era} =
+                     Response.decode(roll_forward(era_index, alonzo_header_body(1, 64_024)))
+          end
+        end)
+
+      assert log =~ "Could not parse block"
     end
 
     test "rejects blocks from pre-alonzo eras" do

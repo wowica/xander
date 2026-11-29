@@ -146,8 +146,8 @@ defmodule Xander.ChainSync.Response do
   # Babbage and Conway share the same 10-field header body:
   # [block_number, slot, prev_hash, issuer_vkey, vrf_vkey, vrf_result,
   #  block_body_size, block_body_hash, operational_cert, protocol_version]
-  defp parse_header_body(era, [block_number, _, _, _, _, _, block_body_size | _])
-       when era in [:babbage, :conway],
+  defp parse_header_body(era, [block_number, _, _, _, _, _, block_body_size | rest])
+       when era in [:babbage, :conway] and length(rest) == 3,
        do: {:ok, block_number, block_body_size}
 
   defp parse_header_body(_era, _header_body), do: :unsupported_header_body
