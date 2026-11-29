@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Xander.ChainSync` support for Alonzo era blocks. Use `sync_from: :alonzo`
+to sync from the start of the Alonzo era (currently supported on the mainnet
+and preview networks). On preview, which starts in the Alonzo era, this syncs
+from the first block of the chain. Alonzo blocks are passed to `handle_block/2`
+with `era: :alonzo`.
 - `Xander.ChainSync` support for Babbage era blocks. Use `sync_from: :babbage`
 to sync from the start of the Babbage era (currently supported on the mainnet
 and preview networks). Blocks passed to `handle_block/2` now include an `:era`

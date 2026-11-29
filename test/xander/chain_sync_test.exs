@@ -384,6 +384,22 @@ defmodule Xander.ChainSyncTest do
       assert log =~ "Syncing from babbage is only supported"
     end
 
+    test "ignores start when sync_from is :alonzo on an unsupported network" do
+      log =
+        capture_log(fn ->
+          assert :ignore ==
+                   ChainSync.start_link(TestHandler,
+                     network: :preprod,
+                     path: "/tmp/test.socket",
+                     port: 0,
+                     type: :socket,
+                     sync_from: :alonzo
+                   )
+        end)
+
+      assert log =~ "Syncing from alonzo is only supported"
+    end
+
     @tag capture_log: true
     test "allows sync_from :origin when network is :yaci_devkit" do
       # This will fail to actually connect but won't be ignored

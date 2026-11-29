@@ -67,6 +67,37 @@ defmodule Xander.ChainSync.LedgerTest do
     end
   end
 
+  describe "alonzo_boundary_target/1" do
+    test "returns the last mary block on mainnet as intersection target" do
+      assert {:ok, %IntersectionTarget{} = target} = Ledger.alonzo_boundary_target(:mainnet)
+
+      assert target.slot == 39_916_796
+
+      assert target.block_hash ==
+               "e72579ff89dc9ed325b723a33624b596c08141c7bd573ecfff56a1f7229e4d09"
+
+      assert target.block_bytes == Base.decode16!(target.block_hash, case: :lower)
+      assert byte_size(target.block_bytes) == 32
+    end
+
+    test "returns the genesis target on preview, which starts in the alonzo era" do
+      assert {:ok, target} = Ledger.alonzo_boundary_target(:preview)
+      assert target == Ledger.genesis_target()
+    end
+
+    test "returns error for networks without a known boundary" do
+      assert {:error, {:unsupported_network, :sanchonet}} =
+               Ledger.alonzo_boundary_target(:sanchonet)
+
+      assert {:error, {:unsupported_network, :preprod}} =
+               Ledger.alonzo_boundary_target(:preprod)
+    end
+
+    test "lists supported networks" do
+      assert Enum.sort(Ledger.alonzo_supported_networks()) == [:mainnet, :preview]
+    end
+  end
+
   describe "custom_point_target/2" do
     test "creates intersection target with given slot and hash" do
       slot = 100_000

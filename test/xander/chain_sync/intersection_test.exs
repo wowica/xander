@@ -149,6 +149,27 @@ defmodule Xander.ChainSync.IntersectionTest do
                Intersection.find_target(transport, socket, :babbage, :sanchonet)
     end
 
+    test "returns alonzo boundary target for the given network when sync_from is :alonzo" do
+      transport = test_transport()
+      socket = {:test_error, :unexpected_recv}
+
+      for network <- [:mainnet, :preview] do
+        assert {:ok, target} = Intersection.find_target(transport, socket, :alonzo, network)
+        assert {:ok, target} == Ledger.alonzo_boundary_target(network)
+      end
+
+      assert {:ok, %IntersectionTarget{slot: nil, block_hash: nil}} =
+               Intersection.find_target(transport, socket, :alonzo, :preview)
+    end
+
+    test "returns error when sync_from is :alonzo on an unsupported network" do
+      transport = test_transport()
+      socket = {:test_error, :unexpected_recv}
+
+      assert {:error, {:unsupported_network, :preprod}} =
+               Intersection.find_target(transport, socket, :alonzo, :preprod)
+    end
+
     test "returns genesis target when sync_from is :origin" do
       transport = test_transport()
       socket = {:test_error, :unexpected_recv}
@@ -175,7 +196,13 @@ defmodule Xander.ChainSync.IntersectionTest do
     test "sends no message to the node when the target is known up front" do
       transport = %Transport{test_transport() | client: RecordingClient}
 
-      for sync_from <- [:conway, :babbage, :origin, {100_000, String.duplicate("ab", 32)}] do
+      for sync_from <- [
+            :conway,
+            :babbage,
+            :alonzo,
+            :origin,
+            {100_000, String.duplicate("ab", 32)}
+          ] do
         assert {:ok, %IntersectionTarget{}} =
                  Intersection.find_target(transport, make_ref(), sync_from, :preview)
       end

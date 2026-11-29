@@ -10,7 +10,7 @@ defmodule Xander.ChainSync.Response do
   @encoded_cbor_data_tag 24
 
   # Era indexes used by the hard fork combinator when wrapping blocks.
-  @supported_eras %{6 => :babbage, 7 => :conway}
+  @supported_eras %{5 => :alonzo, 6 => :babbage, 7 => :conway}
 
   def parse_response(response) do
     case Util.plex(response) do
@@ -108,35 +108,49 @@ defmodule Xander.ChainSync.Response do
       }
     } = header
 
-    case CBOR.decode(header_bytes) do
-      # Blocks are wrapped by the hard fork combinator as [era_index, block],
-      # where block = [header, tx_bodies, tx_witnesses, aux_data, invalid_txs]
-      # and header = [header_body, body_signature].
-      # Babbage and Conway share the same 10-field header body:
-      # [block_number, slot, prev_hash, issuer_vkey, vrf_vkey, vrf_result,
-      #  block_body_size, block_body_hash, operational_cert, protocol_version]
-      {:ok, [era_index, [[[block_number, _, _, _, _, _, block_body_size | _] | _] | _] | _],
-       _rest}
-      when is_map_key(@supported_eras, era_index) ->
-        {:ok,
-         %Header{
-           era: Map.fetch!(@supported_eras, era_index),
-           block_number: block_number,
-           block_body_size: block_body_size,
-           bytes: header_bytes
-         }}
+    # Blocks are wrapped by the hard fork combinator as [era_index, block],
+    # where block = [header, tx_bodies, tx_witnesses, aux_data, invalid_txs]
+    # and header = [header_body, body_signature].
+    with {:ok, [era_index, [[header_body | _] | _] | _], _rest}
+         when is_map_key(@supported_eras, era_index) <- CBOR.decode(header_bytes),
+         era = Map.fetch!(@supported_eras, era_index),
+         {:ok, block_number, block_body_size} <- parse_header_body(era, header_body) do
+      {:ok,
+       %Header{
+         era: era,
+         block_number: block_number,
+         block_body_size: block_body_size,
+         bytes: header_bytes
+       }}
+    else
+      {:error, reason} ->
+        {:error, reason}
 
-      {:ok, _unsupported_era, _rest} ->
+      _unsupported_era ->
         Logger.error(
-          "Could not parse block. Only babbage and conway era formats are currently supported."
+          "Could not parse block. Only alonzo, babbage and conway era formats are currently supported."
         )
 
         {:error, :unsupported_era}
-
-      {:error, reason} ->
-        {:error, reason}
     end
   end
+
+  # Alonzo uses the 15-field Shelley header body:
+  # [block_number, slot, prev_hash, issuer_vkey, vrf_vkey, nonce_vrf,
+  #  leader_vrf, block_body_size, block_body_hash, hot_vkey, sequence_number,
+  #  kes_period, sigma, protocol_major, protocol_minor]
+  defp parse_header_body(:alonzo, [block_number, _, _, _, _, _, _, block_body_size | rest])
+       when length(rest) == 7,
+       do: {:ok, block_number, block_body_size}
+
+  # Babbage and Conway share the same 10-field header body:
+  # [block_number, slot, prev_hash, issuer_vkey, vrf_vkey, vrf_result,
+  #  block_body_size, block_body_hash, operational_cert, protocol_version]
+  defp parse_header_body(era, [block_number, _, _, _, _, _, block_body_size | _])
+       when era in [:babbage, :conway],
+       do: {:ok, block_number, block_body_size}
+
+  defp parse_header_body(_era, _header_body), do: :unsupported_header_body
 
   defp parse_block(block) do
     [[slot_number, block_payload], _block_height] = block

@@ -280,6 +280,36 @@ defmodule Xander.ChainSync.ResponseTest do
       CBOR.encode([2, header, tip])
     end
 
+    # Alonzo uses the 15-field Shelley header body, with block_body_size at index 7.
+    defp alonzo_roll_forward(block_number, block_body_size) do
+      header_body = [block_number, 1, 2, 3, 4, 5, 6, block_body_size, 8, 9, 10, 11, 12, 6, 0]
+      header_bytes = CBOR.encode([5, [[header_body, []], [], [], %{}, []]])
+
+      header = %CBOR.Tag{
+        tag: @encoded_cbor_data_tag,
+        value: %CBOR.Tag{tag: :bytes, value: header_bytes}
+      }
+
+      tip = [[1, %CBOR.Tag{tag: :bytes, value: :crypto.strong_rand_bytes(32)}], 1]
+      CBOR.encode([2, header, tip])
+    end
+
+    test "decodes an alonzo era block (era index 5)" do
+      assert {:ok, %RollForward{header: header}} =
+               Response.decode(alonzo_roll_forward(6_236_060, 64_024))
+
+      assert %Header{era: :alonzo, block_number: 6_236_060, block_body_size: 64_024} = header
+    end
+
+    test "rejects an alonzo era block with a babbage header body" do
+      log =
+        capture_log(fn ->
+          assert {:error, :unsupported_era} = Response.decode(roll_forward_for_era(5, 1, 1))
+        end)
+
+      assert log =~ "Could not parse block"
+    end
+
     test "decodes a babbage era block (era index 6)" do
       assert {:ok, %RollForward{header: header}} =
                Response.decode(roll_forward_for_era(6, 13_012, 4))
@@ -294,11 +324,11 @@ defmodule Xander.ChainSync.ResponseTest do
       assert %Header{era: :conway, block_number: 2_000_000, block_body_size: 1234} = header
     end
 
-    test "rejects blocks from pre-babbage eras" do
+    test "rejects blocks from pre-alonzo eras" do
       log =
         capture_log(fn ->
-          # Alonzo
-          assert {:error, :unsupported_era} = Response.decode(roll_forward_for_era(5, 1, 1))
+          # Mary
+          assert {:error, :unsupported_era} = Response.decode(roll_forward_for_era(4, 1, 1))
         end)
 
       assert log =~ "Could not parse block"
@@ -335,7 +365,7 @@ defmodule Xander.ChainSync.ResponseTest do
         end)
 
       assert log =~ "Could not parse block"
-      assert log =~ "Only babbage and conway era formats are currently supported"
+      assert log =~ "Only alonzo, babbage and conway era formats are currently supported"
     end
 
     test "returns error for invalid CBOR in header bytes" do
