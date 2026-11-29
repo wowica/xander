@@ -14,8 +14,10 @@ end
 alias Xander.Config
 alias Xander.Query
 
+network = System.get_env("CARDANO_NETWORK", "preview") |> String.to_atom()
+
 # Default config connects via a local UNIX socket
-config = Config.default_config!(socket_path, :preview)
+config = Config.default_config!(socket_path, network)
 
 queries = [
   :get_epoch_number,

@@ -84,6 +84,10 @@ defmodule Xander.ChainSync.Response do
           {:ok, %IntersectFound{point: parsed_point, tip: parsed_block}}
         end
 
+      # msgIntersectNotFound: the node has none of the given points.
+      {:ok, [6, _tip], _rest} ->
+        {:error, :intersection_not_found}
+
       {:ok, unknown_response, _rest} ->
         Logger.warning("Unknown response: #{inspect(unknown_response)}")
         {:error, :unknown_response}

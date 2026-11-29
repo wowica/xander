@@ -3,6 +3,7 @@ defmodule Xander.ChainSync do
 
   @active_n2c_versions [9, 10, 11, 12, 13, 14, 15, 16]
   @recv_timeout 5_000
+  @retry_connect_interval 5_000
 
   @doc """
   Invoked when a new block is emitted. This callback is required.
@@ -102,6 +103,13 @@ defmodule Xander.ChainSync do
 
         :ignore
 
+      sync_from == :conway && network not in Ledger.conway_supported_networks() ->
+        Logger.error(
+          "Syncing from conway is only supported on the following networks: #{inspect(Ledger.conway_supported_networks())}"
+        )
+
+        :ignore
+
       sync_from == :babbage && network not in Ledger.babbage_supported_networks() ->
         Logger.error(
           "Syncing from babbage is only supported on the following networks: #{inspect(Ledger.babbage_supported_networks())}"
@@ -142,8 +150,13 @@ defmodule Xander.ChainSync do
 
       {:error, reason} ->
         Logger.error("Error reaching socket #{inspect(reason)}")
-        {:next_state, :disconnected, data}
+        {:keep_state, data, [retry_connect_action()]}
     end
+  end
+
+  def disconnected(:state_timeout, :retry_connect, data) do
+    Logger.debug("Retrying connection...")
+    {:keep_state, data, [{:next_event, :internal, :connect}]}
   end
 
   def disconnected({:call, from}, _command, data) do
@@ -172,7 +185,7 @@ defmodule Xander.ChainSync do
 
       {:error, reason} ->
         Logger.error("Error establishing handshake: #{inspect(reason)}")
-        {:next_state, :disconnected, data}
+        disconnect_and_retry(data)
     end
   end
 
@@ -207,6 +220,9 @@ defmodule Xander.ChainSync do
              }, [{any(), any(), any()}, ...]}
           | {:next_state, :disconnected | :new_blocks,
              %Xander.ChainSync{:transport => Transport.t(), :socket => any()}}
+          | {:next_state, :disconnected,
+             %Xander.ChainSync{:transport => Transport.t(), :socket => any()},
+             [{:state_timeout, non_neg_integer(), :retry_connect}]}
   def catching_up(
         :internal,
         :find_intersection,
@@ -227,7 +243,7 @@ defmodule Xander.ChainSync do
     else
       {:error, reason} ->
         Logger.error("Find intersection failed: #{inspect(reason)}")
-        {:next_state, :disconnected, data}
+        disconnect_and_retry(data)
     end
   end
 
@@ -645,6 +661,14 @@ defmodule Xander.ChainSync do
         {:error, reason}
     end
   end
+
+  # The retry opens a new connection, with a new handshake and intersection.
+  defp disconnect_and_retry(%__MODULE__{transport: transport, socket: socket} = data) do
+    _ = Transport.close(transport, socket)
+    {:next_state, :disconnected, %__MODULE__{data | socket: nil}, [retry_connect_action()]}
+  end
+
+  defp retry_connect_action, do: {:state_timeout, @retry_connect_interval, :retry_connect}
 
   defmacro __using__(_opts) do
     quote do

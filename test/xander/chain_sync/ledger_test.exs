@@ -4,49 +4,66 @@ defmodule Xander.ChainSync.LedgerTest do
   alias Xander.ChainSync.Ledger
   alias Xander.ChainSync.Ledger.IntersectionTarget
 
-  describe "conway_boundary_target/0" do
-    test "returns the last babbage block as intersection target" do
-      target = Ledger.conway_boundary_target()
+  describe "conway_boundary_target/1" do
+    for {network, slot, hash} <- [
+          {:mainnet, 133_660_799,
+           "e757d57eb8dc9500a61c60a39fadb63d9be6973ba96ae337fd24453d4d15c343"},
+          {:preprod, 68_774_372,
+           "36f5b4a370c22fd4a5c870248f26ac72c0ac0ecc34a42e28ced1a4e15136efa4"},
+          {:preview, 55_814_394,
+           "bdd4baa2c81d0500a695f836332193ea06c2ce364e585057142220fc0782144c"}
+        ] do
+      test "returns the last babbage block on #{network} as intersection target" do
+        assert {:ok, %IntersectionTarget{} = target} =
+                 Ledger.conway_boundary_target(unquote(network))
 
-      assert %IntersectionTarget{} = target
-      assert target.slot == 133_660_799
-
-      assert target.block_hash ==
-               "e757d57eb8dc9500a61c60a39fadb63d9be6973ba96ae337fd24453d4d15c343"
+        assert target.slot == unquote(slot)
+        assert target.block_hash == unquote(hash)
+        assert target.block_bytes == Base.decode16!(target.block_hash, case: :lower)
+        assert byte_size(target.block_bytes) == 32
+      end
     end
 
-    test "block_bytes is the decoded hex of block_hash" do
-      target = Ledger.conway_boundary_target()
+    test "returns error for networks without a known boundary" do
+      assert {:error, {:unsupported_network, :sanchonet}} =
+               Ledger.conway_boundary_target(:sanchonet)
 
-      expected_bytes = Base.decode16!(target.block_hash, case: :lower)
-      assert target.block_bytes == expected_bytes
+      assert {:error, {:unsupported_network, :yaci_devkit}} =
+               Ledger.conway_boundary_target(:yaci_devkit)
     end
 
-    test "block_bytes is 32 bytes (256 bits)" do
-      target = Ledger.conway_boundary_target()
-
-      assert byte_size(target.block_bytes) == 32
+    test "lists supported networks" do
+      assert Enum.sort(Ledger.conway_supported_networks()) == [:mainnet, :preprod, :preview]
     end
   end
 
   describe "babbage_boundary_target/1" do
-    test "returns the last alonzo block on preview as intersection target" do
-      assert {:ok, %IntersectionTarget{} = target} = Ledger.babbage_boundary_target(:preview)
-      assert target.slot == 259_180
+    for {network, slot, hash} <- [
+          {:mainnet, 72_316_796,
+           "c58a24ba8203e7629422a24d9dc68ce2ed495420bf40d9dab124373655161a20"},
+          {:preview, 259_180, "0ad91d3bbe350b1cfa05b13dba5263c47c5eca4f97b3a3105eba96416785a487"}
+        ] do
+      test "returns the last alonzo block on #{network} as intersection target" do
+        assert {:ok, %IntersectionTarget{} = target} =
+                 Ledger.babbage_boundary_target(unquote(network))
 
-      assert target.block_hash ==
-               "0ad91d3bbe350b1cfa05b13dba5263c47c5eca4f97b3a3105eba96416785a487"
-
-      assert target.block_bytes == Base.decode16!(target.block_hash, case: :lower)
+        assert target.slot == unquote(slot)
+        assert target.block_hash == unquote(hash)
+        assert target.block_bytes == Base.decode16!(target.block_hash, case: :lower)
+        assert byte_size(target.block_bytes) == 32
+      end
     end
 
     test "returns error for networks without a known boundary" do
       assert {:error, {:unsupported_network, :sanchonet}} =
                Ledger.babbage_boundary_target(:sanchonet)
+
+      assert {:error, {:unsupported_network, :preprod}} =
+               Ledger.babbage_boundary_target(:preprod)
     end
 
     test "lists supported networks" do
-      assert :preview in Ledger.babbage_supported_networks()
+      assert Enum.sort(Ledger.babbage_supported_networks()) == [:mainnet, :preview]
     end
   end
 

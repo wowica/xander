@@ -10,8 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `Xander.ChainSync` support for Babbage era blocks. Use `sync_from: :babbage`
-to sync from the start of the Babbage era (currently supported on the preview
-network). Blocks passed to `handle_block/2` now include an `:era` key.
+to sync from the start of the Babbage era (currently supported on the mainnet
+and preview networks). Blocks passed to `handle_block/2` now include an `:era`
+key.
 - `Xander.Query` support for retrying connection to node when it is not available.
 - `Xander.Transport` module to abstract transport layer details for connecting
 to Cardano nodes, providing a unified interface for both Unix socket
@@ -19,6 +20,15 @@ connections (via `:gen_tcp`) and SSL connections (via `:ssl`).
 
 ### Changed
 
+- `Xander.ChainSync` with `sync_from: :conway` now syncs from the start of the
+Conway era on the preprod and preview networks, in addition to mainnet. On
+other networks, `start_link/2` logs an error and returns `:ignore`.
+`Xander.ChainSync.Ledger.conway_boundary_target/0` is replaced by
+`conway_boundary_target/1`, which takes the network and returns
+`{:ok, target}` or `{:error, {:unsupported_network, network}}`.
+- `run_queries.exs` and `submit_tx.exs` read the network from the
+`CARDANO_NETWORK` environment variable (default `preview`), like
+`run_chain_sync.exs`.
 - Refactored `Xander.Query` to use the new `Xander.Transport` module,
 eliminating the need for mini-protocol implementations to handle
 transport-specific logic.
@@ -28,6 +38,12 @@ transport-specific logic.
 - Refactored `Xander.ChainSync` to use the new `Xander.Transport` module.
 
 ### Fixed
+
+- Fix `Xander.ChainSync` staying in the `disconnected` state forever, with
+the socket open, when the connection, the handshake or the intersection
+fails. It now closes the socket and connects again after 5 seconds, like
+`Xander.Query`. A `msgIntersectNotFound` reply no longer logs an
+"Unknown response" warning.
 
 - Fix `Xander.ChainSync` passing its internal struct instead of the client
 state to `handle_block/2` while catching up to the tip.
