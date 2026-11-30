@@ -3,8 +3,6 @@ defmodule Xander.ChainSync.IntersectionTest do
 
   import ExUnit.CaptureLog
 
-  require Logger
-
   alias Xander.ChainSync.Intersection
   alias Xander.ChainSync.Ledger
   alias Xander.ChainSync.Ledger.IntersectionTarget
