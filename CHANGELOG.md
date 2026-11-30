@@ -22,7 +22,7 @@ block header). `Xander.ChainSync.Response.Header` has new `:slot_number` and
 `:hash` fields.
 - `sync_from: {:points, [{slot, block_hash}, ...]}` option for
 `Xander.ChainSync`, to resume from a checkpoint stored by the client, e.g.
-after a restart of the application.
+after a restart of the application. The points can be in any order.
 - `:max_in_flight` option for `Xander.ChainSync`, the number of msgRequestNext
 pipelined to the node (default 1).
 - `Xander.Messages.find_intersection/1`, which builds a msgFindIntersect with

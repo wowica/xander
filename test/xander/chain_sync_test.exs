@@ -439,6 +439,27 @@ defmodule Xander.ChainSyncTest do
       end
     end
 
+    # The first point is taken as the last block that the client handled.
+    @tag capture_log: true
+    test "sorts the points of sync_from: {:points, points} newest first" do
+      [oldest, middle, newest] = Enum.map(1..3, &block_point/1)
+      {slot, hash} = middle
+
+      {:ok, pid} =
+        ChainSync.start_link(TestHandler,
+          network: :preview,
+          path: "/tmp/nonexistent.socket",
+          port: 0,
+          type: :socket,
+          sync_from: {:points, [oldest, newest, middle, {slot, String.upcase(hash)}]}
+        )
+
+      assert {:disconnected, %ChainSync{recent_points: recent_points}} = :sys.get_state(pid)
+      assert recent_points.points == [newest, middle, oldest]
+      assert recent_points.size == 3
+      GenServer.stop(pid)
+    end
+
     test "ignores start when max_in_flight is not a positive integer" do
       log =
         capture_log(fn ->

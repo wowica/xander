@@ -115,12 +115,12 @@ defmodule Xander.ChainSync do
       * `:origin` - the start of the chain (only on `:yaci_devkit`).
       * `{slot, block_hash}` - the block after the given point.
       * `{:points, [{slot, block_hash}, ...]}` - the block after the newest
-        of the given points that is on the node's chain, newest first. Use
-        it to resume from a checkpoint stored by the client, for example
-        the last blocks passed to `c:handle_block/2`. When the newest point
-        is not on the chain, `c:handle_rollback/2` is invoked with the
-        newest one that is. When none of them is, the process stops with
-        `{:shutdown, :intersection_not_found}`.
+        of the given points that is on the node's chain. The points can be
+        in any order. Use it to resume from a checkpoint stored by the
+        client, for example the last blocks passed to `c:handle_block/2`.
+        When the newest point is not on the chain, `c:handle_rollback/2` is
+        invoked with the newest one that is. When none of them is, the
+        process stops with `{:shutdown, :intersection_not_found}`.
       * anything else - the node's current tip.
     * `:max_in_flight` - the number of msgRequestNext sent without waiting
       for their replies (pipelining). Defaults to #{@default_max_in_flight}.
@@ -204,7 +204,7 @@ defmodule Xander.ChainSync do
           :error ->
             Logger.error(
               "sync_from: {:points, points} expects a non-empty list of {slot, block_hash} " <>
-                "points, newest first, got: #{inspect(points)}"
+                "points, got: #{inspect(points)}"
             )
 
             :ignore
@@ -215,6 +215,9 @@ defmodule Xander.ChainSync do
     end
   end
 
+  # Returns the points newest first, whatever the order they are given in.
+  # The newest point is taken as the last block that the client handled, so a
+  # wrong order would pass a rollback to a newer block to the client.
   defp parse_points([_ | _] = points) do
     Enum.reduce_while(points, {:ok, []}, fn point, {:ok, acc} ->
       case parse_point(point) do
@@ -223,7 +226,7 @@ defmodule Xander.ChainSync do
       end
     end)
     |> case do
-      {:ok, points} -> {:ok, Enum.reverse(points)}
+      {:ok, points} -> {:ok, points |> Enum.uniq() |> Enum.sort_by(&elem(&1, 0), :desc)}
       :error -> :error
     end
   end
