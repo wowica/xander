@@ -1,5 +1,6 @@
 defmodule Xander.ChainSync.IntersectionTest do
-  use ExUnit.Case, async: true
+  # Not async: log_of_find_intersection/1 changes a log level that is global.
+  use ExUnit.Case, async: false
 
   import ExUnit.CaptureLog
 
@@ -439,22 +440,41 @@ defmodule Xander.ChainSync.IntersectionTest do
       assert newest_bytes == elem(newest, 1)
     end
 
-    test "does not log syncing from origin when another point was found" do
-      {slot, bytes} = point = {100, :crypto.strong_rand_bytes(32)}
-      Process.put(:response, build_intersect_found_response(slot, bytes, 150_000_000, <<0::256>>))
+    # Returns the messages that this process logs. capture_log/2 also captures
+    # the messages of other processes, for example of a process that a test of
+    # another module did not stop.
+    defp log_of_find_intersection(points) do
       transport = %Transport{test_transport() | client: FoundClient}
       # The test helper only logs errors.
       Logger.put_module_level(Intersection, :debug)
       on_exit(fn -> Logger.delete_module_level(Intersection) end)
 
       log =
-        capture_log([level: :debug], fn ->
-          assert {:ok, _} =
-                   Intersection.find_intersection(transport, make_ref(), [point, :origin])
+        capture_log([metadata: [:pid]], fn ->
+          assert {:ok, _} = Intersection.find_intersection(transport, make_ref(), points)
         end)
+
+      pid = "pid=#{:erlang.pid_to_list(self())}"
+      log |> String.split("\n") |> Enum.filter(&(&1 =~ pid)) |> Enum.join("\n")
+    end
+
+    test "does not log syncing from origin when another point was found" do
+      {slot, bytes} = point = {100, :crypto.strong_rand_bytes(32)}
+      Process.put(:response, build_intersect_found_response(slot, bytes, 150_000_000, <<0::256>>))
+
+      log = log_of_find_intersection([point, :origin])
 
       assert log =~ "Syncing from slot: 100"
       refute log =~ "Syncing from origin"
+    end
+
+    test "logs syncing from origin when the origin was found" do
+      Process.put(:response, build_origin_intersect_found_response(150_000_000, <<0::256>>))
+
+      log = log_of_find_intersection([{100, <<1::256>>}, :origin])
+
+      assert log =~ "Syncing from origin"
+      refute log =~ "Syncing from slot"
     end
 
     test "returns an error when the node has none of the points" do
