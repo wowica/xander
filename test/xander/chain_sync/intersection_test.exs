@@ -38,11 +38,13 @@ defmodule Xander.ChainSync.IntersectionTest do
   end
 
   # Serves the :chunks one by one, as separate socket reads, then times out.
+  # Each read takes at least :recv_sleep milliseconds.
   defmodule ChunkedClient do
     def send(_socket, _data), do: :ok
 
     def recv(_socket, _length, timeout) do
       Kernel.send(self(), {:recv_timeout, timeout})
+      Process.sleep(Process.get(:recv_sleep, 0))
 
       case Process.get(:chunks) do
         [chunk | rest] ->
@@ -472,15 +474,21 @@ defmodule Xander.ChainSync.IntersectionTest do
         build_intersect_found_response(slot, bytes, 150_000_000, <<0::256>>)
 
       Process.put(:chunks, [first, second, third])
+      Process.put(:recv_sleep, 20)
       transport = %Transport{test_transport() | client: ChunkedClient}
 
       assert {:ok, %{point: %{slot_number: ^slot, bytes: ^bytes}}} =
                Intersection.find_intersection(transport, make_ref(), [point])
 
-      # The reads share one timeout, so a slow reply can't extend it.
+      # The reads share one deadline, so a slow reply can't extend it. Each read
+      # takes 20 ms or more, so it makes the time that is left at least 10 ms
+      # shorter, also when the machine is slow.
       assert_received {:recv_timeout, first_timeout}
       assert_received {:recv_timeout, second_timeout}
-      assert second_timeout <= first_timeout
+      assert_received {:recv_timeout, third_timeout}
+      assert first_timeout <= 10_000
+      assert second_timeout <= first_timeout - 10
+      assert third_timeout <= second_timeout - 10
     end
 
     test "returns the read error when the rest of the reply does not arrive" do
@@ -499,6 +507,51 @@ defmodule Xander.ChainSync.IntersectionTest do
         end)
 
       assert log =~ "Find intersection response failed"
+    end
+
+    test "does not read when the deadline has passed" do
+      {slot, bytes} = point = {100, :crypto.strong_rand_bytes(32)}
+      reply = build_intersect_found_response(slot, bytes, 150_000_000, <<0::256>>)
+      Process.put(:chunks, [reply])
+
+      assert_timeout([point], System.monotonic_time(:millisecond) - 1)
+      assert recv_timeouts() == []
+    end
+
+    # Each read gets some bytes before its timeout, so only the deadline can
+    # stop the reads of a node that never completes its reply.
+    test "does no more reads after the deadline when the reply is too slow" do
+      {slot, bytes} = point = {100, :crypto.strong_rand_bytes(32)}
+      reply = build_intersect_found_response(slot, bytes, 150_000_000, <<0::256>>)
+      Process.put(:chunks, for(<<byte <- reply>>, do: <<byte>>))
+      Process.put(:recv_sleep, 5)
+
+      assert_timeout([point], System.monotonic_time(:millisecond) + 50)
+
+      # 10 reads take 50 ms or more. A slow machine does fewer of them.
+      timeouts = recv_timeouts()
+      assert length(timeouts) <= 11
+      assert Enum.all?(timeouts, &(&1 in 1..50))
+    end
+
+    defp assert_timeout(points, deadline) do
+      transport = %Transport{test_transport() | client: ChunkedClient}
+
+      log =
+        capture_log(fn ->
+          assert {:error, :timeout} =
+                   Intersection.find_intersection_before(transport, make_ref(), points, deadline)
+        end)
+
+      assert log =~ "Find intersection response failed: :timeout"
+    end
+
+    defp recv_timeouts do
+      receive do
+        {:recv_timeout, timeout} -> [timeout | recv_timeouts()]
+      after
+        0 -> []
+      end
     end
 
     test "returns an error when the node replies with another message" do

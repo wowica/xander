@@ -472,6 +472,142 @@ defmodule Xander.ChainSyncTest do
       GenServer.stop(pid)
     end
 
+    test "ignores start when a hash of sync_from: {:points, points} does not have 32 bytes" do
+      hash = String.duplicate("ab", 32)
+
+      for size <- [0, 1, 28, 31, 33, 64] do
+        points = [{2, hash}, {1, String.duplicate("ab", size)}]
+
+        log =
+          capture_log(fn ->
+            assert :ignore ==
+                     ChainSync.start_link(TestHandler,
+                       network: :preview,
+                       path: "/tmp/test.socket",
+                       port: 0,
+                       type: :socket,
+                       sync_from: {:points, points}
+                     )
+          end)
+
+        assert log =~ "sync_from: {:points, points} expects a non-empty list"
+        assert log =~ inspect(points)
+      end
+    end
+
+    test "ignores start when a slot of sync_from: {:points, points} is not an integer" do
+      for slot <- [1.0, "1", nil] do
+        points = [{slot, String.duplicate("ab", 32)}]
+
+        log =
+          capture_log(fn ->
+            assert :ignore ==
+                     ChainSync.start_link(TestHandler,
+                       network: :preview,
+                       path: "/tmp/test.socket",
+                       port: 0,
+                       type: :socket,
+                       sync_from: {:points, points}
+                     )
+          end)
+
+        assert log =~ "sync_from: {:points, points} expects a non-empty list"
+      end
+    end
+
+    test "ignores start when max_in_flight is not an integer" do
+      for max_in_flight <- [1.5, "2", nil] do
+        log =
+          capture_log(fn ->
+            assert :ignore ==
+                     ChainSync.start_link(TestHandler,
+                       network: :preview,
+                       path: "/tmp/test.socket",
+                       port: 0,
+                       type: :socket,
+                       max_in_flight: max_in_flight
+                     )
+          end)
+
+        assert log =~ "max_in_flight must be a positive integer"
+      end
+    end
+
+    test "keeps the number of requests of :max_in_flight in flight" do
+      {pid, node} = start_with_node(max_in_flight: 3)
+      assert new_requests(pid, node) == List.duplicate(next_request(), 3)
+
+      # A new request is sent for each reply.
+      :ok = :gen_tcp.send(node, build_roll_backward_to(block_point(0)))
+      assert new_requests(pid, node) == [next_request()]
+
+      blocks = build_roll_forward_response(1, 4) <> build_roll_forward_response(2, 4)
+      :ok = :gen_tcp.send(node, blocks)
+      assert_receive {:block_received, %{block_number: 2}}, 5_000
+      assert new_requests(pid, node) == List.duplicate(next_request(), 2)
+    end
+
+    test "keeps one request in flight when :max_in_flight is not given" do
+      {pid, node} = start_with_node([])
+      assert new_requests(pid, node) == [next_request()]
+
+      :ok = :gen_tcp.send(node, build_roll_backward_to(block_point(0)))
+      assert new_requests(pid, node) == [next_request()]
+    end
+
+    # Starts a process that syncs from block 0, and gives the socket of the
+    # node that it connects to. The handshake and the intersection are done.
+    defp start_with_node(opts) do
+      # A path in the build directory can be too long for a Unix socket.
+      name = "xander-#{Base.url_encode64(:crypto.strong_rand_bytes(6))}.socket"
+      path = Path.join(System.tmp_dir!(), name)
+      on_exit(fn -> File.rm(path) end)
+
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ifaddr: {:local, path}])
+
+      opts =
+        [network: :mainnet, path: path, port: 0, type: :socket, sync_from: block_point(0)] ++
+          opts ++ [test_pid: self()]
+
+      pid =
+        start_supervised!(%{
+          id: ChainSync,
+          start: {ChainSync, :start_link, [TestHandler, opts]},
+          restart: :temporary
+        })
+
+      {:ok, node} = :gen_tcp.accept(listener, 5_000)
+      _proposal = receive_message(node)
+      :ok = :gen_tcp.send(node, build_handshake_accept_response())
+      assert find_intersect_points(receive_message(node)) == [block_point(0)]
+      :ok = :gen_tcp.send(node, build_intersect_found_at(block_point(0)))
+      {pid, node}
+    end
+
+    # The payload of the next message that the node receives.
+    defp receive_message(node, timeout \\ 5_000) do
+      with {:ok, <<_timestamp::32, _protocol::16, size::16>>} <- :gen_tcp.recv(node, 8, timeout) do
+        {:ok, payload} = :gen_tcp.recv(node, size, 5_000)
+        payload
+      end
+    end
+
+    # The messages that the process sent since the last call, at least one. The
+    # process replies to :sys.get_state/1 after it handled the event in which it
+    # sent the first one, so all the messages of that event are in the socket.
+    defp new_requests(pid, node) do
+      request = receive_message(node)
+      assert {:syncing, _data} = :sys.get_state(pid)
+      [request | messages_in_socket(node)]
+    end
+
+    defp messages_in_socket(node) do
+      case receive_message(node, 0) do
+        {:error, :timeout} -> []
+        payload -> [payload | messages_in_socket(node)]
+      end
+    end
+
     test "ignores start when max_in_flight is not a positive integer" do
       log =
         capture_log(fn ->
@@ -1473,6 +1609,11 @@ defmodule Xander.ChainSyncTest do
       assert started_with([point]).recent_points.points == [point]
     end
 
+    test "accepts slot 0" do
+      point = {0, hash_of(0, 1)}
+      assert started_with([point]).recent_points.points == [point]
+    end
+
     test "uses the same memory after the first event for each number of points" do
       [size, size] =
         for count <- [5_000, 20_000] do
@@ -1540,8 +1681,8 @@ defmodule Xander.ChainSyncTest do
       data = %ChainSync{data | transport: transport, socket: make_ref()}
       result = ChainSync.catching_up(:internal, :find_intersection, data)
       assert {:next_state, :syncing, %ChainSync{} = data} = result
-      assert [find_intersect, request] = sent_requests()
-      assert request == next_request()
+      assert [find_intersect, requests] = sent_requests()
+      assert requests == :binary.copy(next_request(), data.max_in_flight)
       data = %ChainSync{data | transport: %{transport | client: QueuedRecvClient}}
       {:syncing, find_intersect_points(find_intersect), data}
     end
@@ -2154,6 +2295,462 @@ defmodule Xander.ChainSyncTest do
         assert apply(ChainSync, state, [:info, stale, data]) == :keep_state_and_data
         assert effects() == []
       end
+    end
+  end
+
+  # Keeps the events that it gets in its state, newest first. Closes the
+  # connection at the block :close_at.
+  defmodule HistoryHandler do
+    use Xander.ChainSync
+
+    @impl Xander.ChainSync
+    def handle_block(%{block_number: block_number}, state) do
+      state = %{state | history: [{:block, block_number} | state.history]}
+      if block_number == state.close_at, do: {:close, state}, else: {:ok, :next_block, state}
+    end
+
+    @impl Xander.ChainSync
+    def handle_rollback(%{slot_number: slot}, state),
+      do: {:ok, :next_block, %{state | history: [{:rollback, slot} | state.history]}}
+  end
+
+  describe "what the client returns" do
+    defp history_data(close_at \\ nil),
+      do: %ChainSync{queued_data(HistoryHandler) | state: %{history: [], close_at: close_at}}
+
+    defp history(data), do: Enum.reverse(data.state.history)
+
+    test "keeps the client state that handle_rollback/2 returns" do
+      data =
+        deliver(history_data(), [
+          build_roll_forward_response(1, 4),
+          build_roll_backward_to(block_point(0)),
+          build_roll_forward_response(1, 5)
+        ])
+
+      assert history(data) == [block: 1, rollback: block_slot(0), block: 1]
+    end
+
+    test "keeps the client state that handle_rollback/2 returns for the first rollback" do
+      data = first_connection(history_data())
+      blocks = Enum.map(1..3, &build_roll_forward_response(&1, 4))
+      data = data |> deliver([build_roll_backward_to(block_point(0)) | blocks])
+
+      # Blocks 2 and 3 are rolled back while the process is not connected.
+      data = lose_connection(data)
+      assert {:syncing, _points, data} = connect(data, [block_point(1), block_point(0)])
+
+      data =
+        deliver(data, [build_roll_backward_to(block_point(1)), build_roll_forward_response(2, 5)])
+
+      events = [block: 1, block: 2, block: 3, rollback: block_slot(1), block: 2]
+      assert history(data) == events
+    end
+
+    # Only the first reply after the intersection can be a rollback that the
+    # client does not get.
+    test "passes a rollback to the last block to the client when the first reply was a block" do
+      data =
+        deliver(first_connection(history_data()), [
+          build_roll_forward_response(1, 4),
+          build_roll_backward_to(block_point(1))
+        ])
+
+      assert history(data) == [block: 1, rollback: block_slot(1)]
+    end
+
+    test "closes the socket, keeps the state and does not retry on {:close, state}" do
+      data = history_data(2) |> with_client(RecordingCloseClient)
+      %ChainSync{socket: socket} = data = deliver(data, [build_roll_forward_response(1, 4)])
+      refute_received {:closed, _}
+
+      # No action, so no retry.
+      assert {:next_state, :disconnected, %ChainSync{socket: nil} = data} =
+               ChainSync.syncing(:info, tcp(data, build_roll_forward_response(2, 4)), data)
+
+      assert_received {:closed, ^socket}
+      assert history(data) == [block: 1, block: 2]
+
+      # A block that arrived before the socket was closed.
+      late_block = {:tcp, socket, build_roll_forward_response(3, 4)}
+      assert ChainSync.disconnected(:info, late_block, data) == :keep_state_and_data
+    end
+
+    test "closes the socket and does not retry on {:ok, :stop} from handle_rollback/2" do
+      data = queued_data(StopAtRollbackHandler) |> with_client(RecordingCloseClient)
+      %ChainSync{socket: socket} = data = deliver(data, [build_roll_forward_response(1, 4)])
+
+      assert {:next_state, :disconnected, %ChainSync{socket: nil} = data} =
+               ChainSync.syncing(:info, tcp(data, build_roll_backward_to(block_point(0))), data)
+
+      assert effects() == [{:block, 1}, :armed, {:rollback, block_slot(0)}, :closed]
+
+      # A block that arrived before the socket was closed.
+      late_block = {:tcp, socket, build_roll_forward_response(1, 5)}
+      assert ChainSync.disconnected(:info, late_block, data) == :keep_state_and_data
+      assert effects() == []
+    end
+
+    test "closes the socket and does not retry on {:ok, :stop} for the first rollback" do
+      data = queued_data(StopAtRollbackHandler) |> first_connection()
+      blocks = Enum.map(1..3, &build_roll_forward_response(&1, 4))
+      data = data |> deliver([build_roll_backward_to(block_point(0)) | blocks])
+
+      data = lose_connection(data)
+      assert {:syncing, _points, data} = connect(data, [block_point(1), block_point(0)])
+      flush_mailbox()
+
+      data = with_client(data, RecordingCloseClient)
+      bytes = build_roll_backward_to(block_point(1)) <> build_roll_forward_response(2, 5)
+
+      assert {:next_state, :disconnected, %ChainSync{socket: nil}} =
+               ChainSync.syncing(:info, tcp(data, bytes), data)
+
+      assert effects() == [{:rollback, block_slot(1)}, :closed]
+    end
+  end
+
+  # The msgAwaitReply does not answer the request, so the rollback that follows
+  # it is still the first reply after the intersection.
+  describe "a msgAwaitReply before the first rollback" do
+    test "does not pass the first rollback to the client when it is to the last block" do
+      data = sync_and_disconnect(3)
+      assert {:syncing, _points, data} = connect(data, [block_point(3)])
+
+      data =
+        deliver(data, [
+          build_await_reply_response(),
+          build_roll_backward_to(block_point(3)),
+          build_roll_forward_response(4, 4)
+        ])
+
+      refute_received {:rollback_received, _}
+      assert_received {:block_received, %{block_number: 4}}
+      assert data.state.count == 4
+    end
+
+    test "does not pass the first rollback to the client when it is to the start point" do
+      deliver(first_connection(), [
+        build_await_reply_response() <> build_roll_backward_to(block_point(0)),
+        build_roll_forward_response(1, 4)
+      ])
+
+      refute_received {:rollback_received, _}
+      assert_received {:block_received, %{block_number: 1}}
+    end
+
+    # The client got no event, so the process connects again to find the start
+    # point, and does not stop.
+    test "does not count as the first event" do
+      data = first_connection() |> deliver([build_await_reply_response()]) |> lose_connection()
+      assert {:retry, _data, log} = find_intersection_with_no_point(data)
+      assert log =~ "Could not find the start point of chain sync"
+    end
+
+    test "passes the first rollback to the client when it is to an older point" do
+      data = sync_and_disconnect(3)
+      assert {:syncing, _points, data} = connect(data, [block_point(2)])
+      data = deliver(data, [build_await_reply_response()])
+      assert_one_rollback(data, block_point(2))
+    end
+  end
+
+  # Delivers an event that ends the connection, after the client got the blocks
+  # 1 to last. Asserts that the process closes the socket and connects again,
+  # and that it then resumes after the last block with the state of the client.
+  # Returns the log.
+  defp assert_resumes(%ChainSync{socket: socket} = data, event, last) do
+    {result, log} = with_log(fn -> ChainSync.syncing(:info, event, data) end)
+    assert_resumes_after(result, socket, last)
+    log
+  end
+
+  defp assert_resumes_after(result, socket, last) do
+    assert {:next_state, :disconnected, %ChainSync{socket: nil} = data,
+            [{:state_timeout, 5_000, :retry_connect}]} = result
+
+    assert_received {:closed, ^socket}
+    flush_mailbox()
+
+    points = Enum.map(last..0//-1, &block_point/1)
+    data = %ChainSync{data | transport: queued_data().transport}
+    assert {:syncing, ^points, data} = connect(data, points)
+    assert_received {:setopts, [active: :once]}
+
+    next = last + 1
+
+    data =
+      deliver(data, [
+        build_roll_backward_to(block_point(last)),
+        build_roll_forward_response(next, 4)
+      ])
+
+    refute_received {:rollback_received, _}
+    assert_received {:block_received, %{block_number: ^next}}
+    refute_received {:block_received, _}
+    assert sent_requests() == [next_request(), next_request()]
+    assert data.state.count == next
+    flush_mailbox()
+  end
+
+  # Syncs the blocks 1 to last with a client that records the close.
+  defp synced_data(last, client \\ RecordingCloseClient) do
+    blocks = Enum.map(1..last//1, &build_roll_forward_response(&1, 4))
+    data = deliver(first_connection(), [build_roll_backward_to(block_point(0)) | blocks])
+    flush_mailbox()
+    with_client(data, client)
+  end
+
+  defp with_failing_setopts(%ChainSync{transport: %Transport{} = transport} = data),
+    do: %ChainSync{data | transport: %Transport{transport | setopts_module: FailingSetoptsModule}}
+
+  describe "syncing/3 when the connection is lost" do
+    test "resumes from the last block after the node closes the connection" do
+      for closed <- [:tcp_closed, :ssl_closed] do
+        data = synced_data(2)
+        assert_resumes(data, {closed, data.socket}, 2)
+      end
+    end
+
+    test "resumes from the last block after a socket error" do
+      for error <- [:tcp_error, :ssl_error] do
+        data = synced_data(2)
+        log = assert_resumes(data, {error, data.socket, :etimedout}, 2)
+        assert log =~ "Socket error: :etimedout"
+      end
+    end
+
+    test "ignores the end of a previous connection" do
+      data = synced_data(2)
+      old_socket = make_ref()
+
+      for event <- [
+            {:tcp_closed, old_socket},
+            {:ssl_closed, old_socket},
+            {:tcp_error, old_socket, :etimedout},
+            {:ssl_error, old_socket, :etimedout}
+          ] do
+        assert ChainSync.syncing(:info, event, data) == :keep_state_and_data
+      end
+
+      refute_received {:closed, _}
+    end
+
+    test "resumes from the last block of the read after the next request can't be sent" do
+      # Two requests are in flight, and the read has the replies to both of them.
+      data = synced_data(2, FailingSendClient)
+      data = %ChainSync{data | in_flight: 2, max_in_flight: 2}
+      Process.put(:max_sends, 0)
+
+      data = read(data, Enum.map_join(3..4, &build_roll_forward_response(&1, 4)))
+      assert effects() == [{:block, 3}, :send_failed, :next_message]
+
+      log = assert_resumes(data, {:next_message, data.socket}, 4)
+      assert log =~ "Chain sync failed: :closed"
+    end
+
+    test "stops at a reply to a request that could not be sent" do
+      # The read has the replies to the two requests, and one more block.
+      data = synced_data(2, FailingSendClient)
+      data = %ChainSync{data | in_flight: 2, max_in_flight: 2}
+      Process.put(:max_sends, 0)
+
+      data = data |> read(Enum.map_join(3..5, &build_roll_forward_response(&1, 4)))
+      data = next_message(data)
+      assert effects() == [{:block, 3}, :send_failed, :next_message, {:block, 4}, :next_message]
+
+      {result, _log} =
+        with_log(fn -> ChainSync.syncing(:info, {:next_message, data.socket}, data) end)
+
+      assert {:stop, {:unexpected_message, %RollForward{}}, %ChainSync{socket: nil}} = result
+      assert effects() == [:closed]
+    end
+
+    test "closes the socket when it stops at a message that can't be decoded" do
+      %ChainSync{socket: socket} = data = synced_data(2)
+      bytes = wrap_in_multiplexer(CBOR.encode([99]), 5)
+      {result, log} = with_log(fn -> ChainSync.syncing(:info, tcp(data, bytes), data) end)
+
+      assert {:stop, {:invalid_message, :unknown_response}, %ChainSync{socket: nil}} = result
+      assert_received {:closed, ^socket}
+      assert log =~ "Stopping chain sync"
+    end
+
+    test "resumes from the start point after the first request can't be sent" do
+      %ChainSync{socket: socket} = data = with_client(queued_data(), FailingSendClient)
+      data = %ChainSync{data | sync_from: block_point(0), in_flight: 0}
+      Process.put(:queued_recv, build_intersect_found_at(block_point(0)))
+      # Only msgFindIntersect is sent.
+      Process.put(:max_sends, 1)
+
+      {result, log} =
+        with_log(fn -> ChainSync.catching_up(:internal, :find_intersection, data) end)
+
+      assert log =~ "Chain sync failed: :closed"
+      assert_resumes_after(result, socket, 0)
+    end
+
+    test "resumes from the last block after the socket can't be set to active mode" do
+      data = synced_data(2) |> with_failing_setopts()
+      log = assert_resumes(data, tcp(data, build_roll_forward_response(3, 4)), 3)
+      assert log =~ "Could not set the socket to active mode: :einval"
+    end
+
+    test "resumes from the start point after the socket can't be set to active mode" do
+      data = queued_data() |> with_client(FailingSendClient) |> with_failing_setopts()
+      data = %ChainSync{data | sync_from: block_point(0), in_flight: 0}
+      Process.put(:queued_recv, build_intersect_found_at(block_point(0)))
+      Process.put(:max_sends, 2)
+
+      {result, log} =
+        with_log(fn -> ChainSync.catching_up(:internal, :find_intersection, data) end)
+
+      assert log =~ "Could not set the socket to active mode: :einval"
+      assert_resumes_after(result, data.socket, 0)
+    end
+  end
+
+  describe "syncing/3 over SSL" do
+    test "passes the blocks to the client and requests the next ones" do
+      <<part::binary-size(30), rest::binary>> = build_roll_forward_response(2, 4)
+
+      data =
+        for bytes <- [build_roll_forward_response(1, 4) <> part, rest], reduce: queued_data() do
+          data ->
+            event = {:ssl, data.socket, bytes}
+            assert {:next_state, :syncing, data} = ChainSync.syncing(:info, event, data)
+            handle_rest_of_read(data)
+        end
+
+      assert effects() == [{:block, 1}, :request, :armed, {:block, 2}, :request, :armed]
+      assert data.state.count == 2
+    end
+
+    test "ignores the data of a previous connection" do
+      data = queued_data()
+      event = {:ssl, make_ref(), build_roll_forward_response(1, 4)}
+      assert ChainSync.syncing(:info, event, data) == :keep_state_and_data
+      assert effects() == []
+    end
+  end
+
+  # On the next connection, the node sends the message again from its start. If
+  # the process kept the old bytes, it could not decode the new ones.
+  describe "a connection that is lost in the middle of a message" do
+    # The parts of a message that the last read can end with: each part of its
+    # segment, and each complete segment that has only a part of the message.
+    defp message_parts(message) do
+      <<_header::binary-size(8), payload::binary>> = message
+
+      for(size <- 1..(byte_size(message) - 1), do: binary_part(message, 0, size)) ++
+        for size <- 1..(byte_size(payload) - 1),
+            do: wrap_in_multiplexer(binary_part(payload, 0, size), 5)
+    end
+
+    # The client gets the blocks 2 and 3 one time each, and no rollback.
+    defp assert_blocks_2_and_3(data) do
+      assert_received {:block_received, %{block_number: 2}}
+      assert_received {:block_received, %{block_number: 3}}
+      refute_received {:block_received, _}
+      refute_received {:rollback_received, _}
+      assert data.state.count == 3
+      flush_mailbox()
+    end
+
+    defp data_in_the_middle_of_a_message(part) do
+      blocks = [build_roll_forward_response(1, 4), part]
+      data = deliver(first_connection(), [build_roll_backward_to(block_point(0)) | blocks])
+      assert data.state.count == 1
+      data
+    end
+
+    defp replies_from_block_1 do
+      [build_roll_backward_to(block_point(1))] ++
+        Enum.map(2..3, &build_roll_forward_response(&1, 4))
+    end
+
+    test "does not use the old bytes after the next intersection" do
+      for part <- message_parts(build_roll_forward_response(2, 4)) do
+        data = part |> data_in_the_middle_of_a_message() |> lose_connection()
+        assert {:syncing, _points, data} = connect(data, [block_point(1)])
+        data |> deliver(replies_from_block_1()) |> assert_blocks_2_and_3()
+      end
+    end
+
+    # Here nothing clears the buffer before the next intersection.
+    test "starts each sync without the bytes of an earlier one" do
+      for part <- message_parts(build_roll_forward_response(2, 4)) do
+        data = data_in_the_middle_of_a_message(part)
+        flush_mailbox()
+        assert {:syncing, _points, data} = connect(data, [block_point(1)])
+        data |> deliver(replies_from_block_1()) |> assert_blocks_2_and_3()
+      end
+    end
+
+    # From disconnected to connected, catching_up and syncing.
+    test "does not use the old bytes in the complete cycle of the next connection" do
+      data = %ChainSync{
+        queued_data()
+        | socket: nil,
+          in_flight: 0,
+          network: :mainnet,
+          sync_from: block_point(0)
+      }
+
+      for part <- message_parts(build_roll_forward_response(2, 4)) do
+        replies = [build_roll_backward_to(block_point(0)), build_roll_forward_response(1, 4)]
+        data = data |> connect_again(block_point(0), replies ++ [part]) |> handle_mailbox()
+        assert_received {:block_received, %{block_number: 1}}
+
+        {result, _log} =
+          with_log(fn -> ChainSync.syncing(:info, {:tcp_closed, data.socket}, data) end)
+
+        assert {:next_state, :disconnected, %ChainSync{socket: nil} = data, _actions} = result
+        assert RecentPoints.newest(data.recent_points) == block_point(1)
+
+        data
+        |> connect_again(block_point(1), replies_from_block_1())
+        |> handle_mailbox()
+        |> assert_blocks_2_and_3()
+      end
+    end
+
+    # Handles the events of the states, as gen_statem does, from the timeout of
+    # the retry to the first requests.
+    defp connect_again(%ChainSync{transport: %Transport{} = transport} = data, point, replies) do
+      responses = [build_handshake_accept_response(), build_intersect_found_at(point)]
+      connect_opts = [responses: responses, replies: replies]
+      transport = %Transport{transport | client: FakeNodeClient, connect_opts: connect_opts}
+      data = %ChainSync{data | transport: transport}
+
+      assert {:keep_state, data, [{:next_event, :internal, :connect}]} =
+               ChainSync.disconnected(:state_timeout, :retry_connect, data)
+
+      assert {:next_state, :connected, data, [{:next_event, :internal, :establish}]} =
+               ChainSync.disconnected(:internal, :connect, data)
+
+      assert {:next_state, :catching_up, data, [{:next_event, :internal, :find_intersection}]} =
+               ChainSync.connected(:internal, :establish, data)
+
+      assert {:next_state, :syncing, data} =
+               ChainSync.catching_up(:internal, :find_intersection, data)
+
+      data
+    end
+
+    # Handles the messages of the socket and of the process to itself.
+    defp handle_mailbox(%ChainSync{socket: socket} = data) do
+      receive do
+        {:tcp, ^socket, _bytes} = message -> handle_mailbox(message, data)
+        {:next_message, ^socket} = message -> handle_mailbox(message, data)
+      after
+        0 -> data
+      end
+    end
+
+    defp handle_mailbox(message, data) do
+      assert {:next_state, :syncing, data} = ChainSync.syncing(:info, message, data)
+      handle_mailbox(data)
     end
   end
 

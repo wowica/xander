@@ -66,7 +66,13 @@ defmodule Xander.ChainSync.Intersection do
   """
   def find_intersection(transport, socket, points) when is_list(points) do
     deadline = System.monotonic_time(:millisecond) + @recv_timeout
+    find_intersection_before(transport, socket, points, deadline)
+  end
 
+  # Public only for the tests, which can't wait until the deadline of
+  # find_intersection/3 passes.
+  @doc false
+  def find_intersection_before(transport, socket, points, deadline) do
     with :ok <- Transport.send(transport, socket, Messages.find_intersection(points)),
          {:ok, message} <- recv_message(transport, socket, MessageBuffer.new(), deadline) do
       Logger.debug("Find intersection response successful")

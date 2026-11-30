@@ -129,6 +129,14 @@ defmodule Xander.ChainSync.RecentPointsTest do
       assert recent.points == [{50, String.duplicate("f", 64)} | Enum.map(2..0//-1, &point/1)]
     end
 
+    # Points of forks (sync_from: {:points, points}) can have the same slot.
+    test "makes the rollback point the newest one when a different block has its slot" do
+      {slot, _hash} = point(3)
+      rollback_point = {slot, String.duplicate("f", 64)}
+      recent = points_up_to(5) |> RecentPoints.rollback(rollback_point)
+      assert RecentPoints.newest(recent) == rollback_point
+    end
+
     test "drops all points on a rollback to origin" do
       recent = points_up_to(5) |> RecentPoints.rollback(:origin)
       assert recent.points == [:origin]
