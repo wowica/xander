@@ -897,9 +897,9 @@ defmodule Xander.ChainSyncTest do
 
     test "stops when none of the points is on the node's chain" do
       %ChainSync{transport: %Transport{} = transport} = data = sync_and_disconnect(2)
-      socket = data.socket
-      Process.put(:queued_recv, build_intersect_not_found_response())
-      data = %ChainSync{data | transport: %Transport{transport | client: RecordingCloseClient}}
+      socket = {:test_response, build_intersect_not_found_response()}
+      transport = %Transport{transport | client: RecordingCloseClient}
+      data = %ChainSync{data | transport: transport, socket: socket}
 
       log =
         capture_log(fn ->
@@ -909,6 +909,43 @@ defmodule Xander.ChainSyncTest do
 
       assert log =~ "Could not resume chain sync"
       assert_received {:closed, ^socket}
+    end
+
+    test "resumes when the node's reply is split across socket reads" do
+      data = sync_and_disconnect(5)
+      Process.put(:queued_recv, build_intersect_found_at(block_point(5)))
+      Process.put(:recv_chunk_size, 7)
+
+      assert {:next_state, :syncing, data} =
+               ChainSync.catching_up(:internal, :find_intersection, data)
+
+      assert RecentPoints.newest(data.recent_points) == block_point(5)
+    end
+
+    # Only msgIntersectNotFound means that the node has none of the points.
+    test "retries, and keeps the points, when the node's reply is not understood" do
+      replies = [
+        wrap_in_multiplexer(CBOR.encode([99]), 5),
+        build_await_reply_response(),
+        binary_part(build_intersect_found_at(block_point(5)), 0, 20)
+      ]
+
+      for reply <- replies do
+        data = sync_and_disconnect(5)
+        Process.put(:queued_recv, reply)
+
+        log =
+          capture_log(fn ->
+            assert {:next_state, :disconnected, %ChainSync{socket: nil, recent_points: points},
+                    [{:state_timeout, 5_000, :retry_connect}]} =
+                     ChainSync.catching_up(:internal, :find_intersection, data)
+
+            assert RecentPoints.newest(points) == block_point(5)
+          end)
+
+        assert log =~ "Find intersection failed"
+        flush_mailbox()
+      end
     end
 
     test "resumes from the points given in sync_from" do

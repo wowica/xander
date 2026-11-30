@@ -37,6 +37,24 @@ defmodule Xander.ChainSync.IntersectionTest do
     def recv(_socket, _length, _timeout), do: {:ok, Process.get(:response)}
   end
 
+  # Serves the :chunks one by one, as separate socket reads, then times out.
+  defmodule ChunkedClient do
+    def send(_socket, _data), do: :ok
+
+    def recv(_socket, _length, timeout) do
+      Kernel.send(self(), {:recv_timeout, timeout})
+
+      case Process.get(:chunks) do
+        [chunk | rest] ->
+          Process.put(:chunks, rest)
+          {:ok, chunk}
+
+        [] ->
+          {:error, :timeout}
+      end
+    end
+  end
+
   defmodule ClosedClient do
     def send(_socket, _data), do: {:error, :closed}
   end
@@ -324,7 +342,7 @@ defmodule Xander.ChainSync.IntersectionTest do
       assert intersect.tip.slot_number == tip_slot
     end
 
-    test "returns error when intersection is not found" do
+    test "returns error when the reply is not a known message" do
       response = build_invalid_response()
 
       transport = test_transport()
@@ -333,7 +351,7 @@ defmodule Xander.ChainSync.IntersectionTest do
       target_slot = 100_000
       target_bytes = :crypto.strong_rand_bytes(32)
 
-      assert {:error, :intersection_not_found} =
+      assert {:error, {:invalid_message, :unknown_response}} =
                Intersection.find_intersection(transport, socket, target_slot, target_bytes)
     end
 
@@ -444,6 +462,51 @@ defmodule Xander.ChainSync.IntersectionTest do
       transport = %Transport{test_transport() | client: FoundClient}
 
       assert {:error, :intersection_not_found} =
+               Intersection.find_intersection(transport, make_ref(), [{1, <<1::256>>}])
+    end
+
+    test "reads a reply split across socket reads" do
+      {slot, bytes} = point = {100, :crypto.strong_rand_bytes(32)}
+
+      <<first::binary-size(5), second::binary-size(20), third::binary>> =
+        build_intersect_found_response(slot, bytes, 150_000_000, <<0::256>>)
+
+      Process.put(:chunks, [first, second, third])
+      transport = %Transport{test_transport() | client: ChunkedClient}
+
+      assert {:ok, %{point: %{slot_number: ^slot, bytes: ^bytes}}} =
+               Intersection.find_intersection(transport, make_ref(), [point])
+
+      # The reads share one timeout, so a slow reply can't extend it.
+      assert_received {:recv_timeout, first_timeout}
+      assert_received {:recv_timeout, second_timeout}
+      assert second_timeout <= first_timeout
+    end
+
+    test "returns the read error when the rest of the reply does not arrive" do
+      {slot, bytes} = point = {100, :crypto.strong_rand_bytes(32)}
+
+      <<first::binary-size(20), _rest::binary>> =
+        build_intersect_found_response(slot, bytes, 150_000_000, <<0::256>>)
+
+      Process.put(:chunks, [first])
+      transport = %Transport{test_transport() | client: ChunkedClient}
+
+      log =
+        capture_log(fn ->
+          assert {:error, :timeout} =
+                   Intersection.find_intersection(transport, make_ref(), [point])
+        end)
+
+      assert log =~ "Find intersection response failed"
+    end
+
+    test "returns an error when the node replies with another message" do
+      payload = CBOR.encode([1])
+      Process.put(:chunks, [<<0::32, 0, 5, byte_size(payload)::16, payload::binary>>])
+      transport = %Transport{test_transport() | client: ChunkedClient}
+
+      assert {:error, {:unexpected_message, %Xander.ChainSync.Response.AwaitReply{}}} =
                Intersection.find_intersection(transport, make_ref(), [{1, <<1::256>>}])
     end
 

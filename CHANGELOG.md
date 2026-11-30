@@ -84,6 +84,11 @@ transport-specific logic.
 
 ### Fixed
 
+- Fix `Xander.ChainSync` treating any reply to msgFindIntersect that it could
+not decode, such as a reply split across two socket reads, as
+msgIntersectNotFound. The reply is now read until it is complete, and only
+msgIntersectNotFound gives `{:error, :intersection_not_found}`. After other
+errors, ChainSync connects again and keeps the points to resume from.
 - Fix `Xander.ChainSync` crashing with a `FunctionClauseError` on
 `:gen_statem.call/2` while connected or syncing. It now replies
 `{:error, :not_supported}`.
