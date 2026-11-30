@@ -1,5 +1,6 @@
 defmodule Xander.ChainSync.Intersection do
   alias Xander.Messages
+  alias Xander.ChainSync.MessageBuffer
   alias Xander.ChainSync.Response
   alias Xander.Transport
   alias Xander.ChainSync.Response.RollBackward
@@ -27,8 +28,9 @@ defmodule Xander.ChainSync.Intersection do
 
   def find_target(_transport, _socket, :origin, _network), do: {:ok, Ledger.genesis_target()}
 
-  def find_target(_transport, _socket, {slot_number, block_hash}, _network),
-    do: {:ok, Ledger.custom_point_target(slot_number, block_hash)}
+  def find_target(_transport, _socket, {slot_number, block_hash}, _network)
+      when is_integer(slot_number) and is_binary(block_hash),
+      do: {:ok, Ledger.custom_point_target(slot_number, block_hash)}
 
   # Any other value syncs from the node's current tip, which is read from the
   # msgRollBackward reply to an initial msgRequestNext.
@@ -45,33 +47,80 @@ defmodule Xander.ChainSync.Intersection do
   end
 
   def find_intersection(transport, socket, tslot, tbytes) do
-    message = Messages.find_intersection(tslot, tbytes)
-    :ok = Transport.send(transport, socket, message)
+    point = if tbytes == nil, do: :origin, else: {tslot, tbytes}
+    find_intersection(transport, socket, [point])
+  end
 
-    case Transport.recv(transport, socket, 0, @recv_timeout) do
-      {:ok, intersection_response} ->
-        Logger.debug("Find intersection response successful")
+  @doc """
+  Sends msgFindIntersect with the given points, newest first, and returns
+  the node's msgIntersectFound reply.
 
-        case Response.parse_response(intersection_response) do
-          {:ok,
-           %IntersectFound{
-             point: %{slot_number: ^tslot, bytes: ^tbytes, hash: hash}
-           } = intersect} ->
-            Logger.debug("Syncing from slot: #{tslot}, block hash: #{hash}")
+  Each point is `{slot_number, block_hash_bytes}`, or `:origin` for the
+  start of the chain. The node replies with the newest of the points that
+  is on its chain.
 
-            {:ok, intersect}
+  Returns `{:error, :intersection_not_found}` only when the node replies
+  with msgIntersectNotFound, that is, when none of the points is on its
+  chain. A reply that is incomplete, can't be decoded or is not expected
+  gives a different error, because it says nothing about the points.
+  """
+  def find_intersection(transport, socket, points) when is_list(points) do
+    deadline = System.monotonic_time(:millisecond) + @recv_timeout
+    find_intersection_before(transport, socket, points, deadline)
+  end
 
-          {:ok, %IntersectFound{} = intersect} ->
-            Logger.debug("Syncing from origin")
-            {:ok, intersect}
+  # Public only for the tests, which can't wait until the deadline of
+  # find_intersection/3 passes.
+  @doc false
+  def find_intersection_before(transport, socket, points, deadline) do
+    with :ok <- Transport.send(transport, socket, Messages.find_intersection(points)),
+         {:ok, message} <- recv_message(transport, socket, MessageBuffer.new(), deadline) do
+      Logger.debug("Find intersection response successful")
 
-          {:error, _error} ->
-            {:error, :intersection_not_found}
+      case message do
+        %IntersectFound{point: %{slot_number: slot, hash: hash}} = intersect ->
+          Logger.debug("Syncing from slot: #{slot}, block hash: #{hash}")
+          {:ok, intersect}
+
+        %IntersectFound{} = intersect ->
+          Logger.debug("Syncing from origin")
+          {:ok, intersect}
+
+        message ->
+          {:error, {:unexpected_message, message}}
+      end
+    end
+  end
+
+  # Reads from the socket until a complete message arrives. All the reads
+  # share the same deadline.
+  defp recv_message(transport, socket, buffer, deadline) do
+    case MessageBuffer.next_message(buffer) do
+      {:ok, message, _buffer} ->
+        {:ok, message}
+
+      {:incomplete, buffer} ->
+        with {:ok, bytes} <- recv_bytes(transport, socket, deadline) do
+          recv_message(transport, socket, MessageBuffer.append(buffer, bytes), deadline)
         end
 
+      {:error, :intersection_not_found} ->
+        {:error, :intersection_not_found}
+
       {:error, reason} ->
-        Logger.error("Find intersection response failed: #{inspect(reason)}")
-        {:error, reason}
+        {:error, {:invalid_message, reason}}
+    end
+  end
+
+  defp recv_bytes(transport, socket, deadline) do
+    timeout = deadline - System.monotonic_time(:millisecond)
+
+    result =
+      if timeout > 0, do: Transport.recv(transport, socket, 0, timeout), else: {:error, :timeout}
+
+    with {:error, reason} <- result do
+      Logger.error("Find intersection response failed: #{inspect(reason)}")
+      {:error, reason}
     end
   end
 end

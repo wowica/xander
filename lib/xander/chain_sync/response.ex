@@ -31,10 +31,22 @@ defmodule Xander.ChainSync.Response do
     @moduledoc """
     A block received in a msgRollForward message.
 
+    `:slot_number` and `:hash` identify the block on the chain. `:hash` is
+    the hex encoded Blake2b-256 hash of the original bytes of the block
+    header, the same hash that points on the chain refer to.
+
     `:transactions` holds the decoded transactions of Conway blocks, and is
     `nil` for the other eras.
     """
-    defstruct [:era, :block_body_size, :block_number, :bytes, :transactions]
+    defstruct [
+      :era,
+      :block_body_size,
+      :block_number,
+      :slot_number,
+      :hash,
+      :bytes,
+      :transactions
+    ]
   end
 
   defmodule IntersectFound do
@@ -147,12 +159,16 @@ defmodule Xander.ChainSync.Response do
     with {:ok, [era_index, [[header_body | _] | _] | _], _rest}
          when is_map_key(@supported_eras, era_index) <- CBOR.decode(header_bytes),
          era = Map.fetch!(@supported_eras, era_index),
-         {:ok, block_number, block_body_size} <- parse_header_body(era, header_body),
+         {:ok, block_number, slot_number, block_body_size} <-
+           parse_header_body(era, header_body),
+         {:ok, hash} <- block_hash(header_bytes),
          {:ok, transactions} <- decode_transactions(era, header_bytes) do
       {:ok,
        %Header{
          era: era,
          block_number: block_number,
+         slot_number: slot_number,
+         hash: hash,
          block_body_size: block_body_size,
          bytes: header_bytes,
          transactions: transactions
@@ -178,18 +194,26 @@ defmodule Xander.ChainSync.Response do
   # [block_number, slot, prev_hash, issuer_vkey, vrf_vkey, nonce_vrf,
   #  leader_vrf, block_body_size, block_body_hash, hot_vkey, sequence_number,
   #  kes_period, sigma, protocol_major, protocol_minor]
-  defp parse_header_body(:alonzo, [block_number, _, _, _, _, _, _, block_body_size | rest])
+  defp parse_header_body(:alonzo, [block_number, slot, _, _, _, _, _, block_body_size | rest])
        when length(rest) == 7,
-       do: {:ok, block_number, block_body_size}
+       do: {:ok, block_number, slot, block_body_size}
 
   # Babbage and Conway share the same 10-field header body:
   # [block_number, slot, prev_hash, issuer_vkey, vrf_vkey, vrf_result,
   #  block_body_size, block_body_hash, operational_cert, protocol_version]
-  defp parse_header_body(era, [block_number, _, _, _, _, _, block_body_size | rest])
+  defp parse_header_body(era, [block_number, slot, _, _, _, _, block_body_size | rest])
        when era in [:babbage, :conway] and length(rest) == 3,
-       do: {:ok, block_number, block_body_size}
+       do: {:ok, block_number, slot, block_body_size}
 
   defp parse_header_body(_era, _header_body), do: :unsupported_header_body
+
+  # The block hash is the hash of the original bytes of the header, so the
+  # header is not re-encoded.
+  defp block_hash(block_bytes) do
+    with {:ok, raw_header} <- Transaction.raw_header(block_bytes) do
+      {:ok, raw_header |> Xander.Blake2b.hash256() |> Base.encode16(case: :lower)}
+    end
+  end
 
   # Transactions are only decoded for Conway blocks.
   defp decode_transactions(:conway, block_bytes) do

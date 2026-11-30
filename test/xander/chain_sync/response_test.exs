@@ -264,9 +264,10 @@ defmodule Xander.ChainSync.ResponseTest do
   end
 
   describe "era-aware header parsing" do
-    defp roll_forward(era_index, header_body) do
-      header_bytes = CBOR.encode([era_index, [[header_body, []], [], [], %{}, []]])
+    defp roll_forward(era_index, header_body),
+      do: roll_forward_of(CBOR.encode([era_index, [[header_body, []], [], [], %{}, []]]))
 
+    defp roll_forward_of(header_bytes) do
       header = %CBOR.Tag{
         tag: @encoded_cbor_data_tag,
         value: %CBOR.Tag{tag: :bytes, value: header_bytes}
@@ -318,6 +319,107 @@ defmodule Xander.ChainSync.ResponseTest do
                Response.decode(roll_forward_for_era(7, 2_000_000, 1234))
 
       assert %Header{era: :conway, block_number: 2_000_000, block_body_size: 1234} = header
+    end
+
+    test "decodes the slot and the hash of the block" do
+      for {era_index, header_body} <- [
+            {5, alonzo_header_body(10, 4)},
+            {6, babbage_header_body(10, 4)},
+            {7, babbage_header_body(10, 4)}
+          ] do
+        assert {:ok, %RollForward{header: header}} =
+                 Response.decode(roll_forward(era_index, header_body))
+
+        # The hash of the header: [header_body, body_signature].
+        expected_hash =
+          [header_body, []]
+          |> CBOR.encode()
+          |> Xander.Blake2b.hash256()
+          |> Base.encode16(case: :lower)
+
+        assert %Header{slot_number: 1, hash: ^expected_hash} = header
+      end
+    end
+
+    # One value can have several encodings in CBOR, and a decoded value does not
+    # tell which one the node sent. The hash is of the bytes that the node sent.
+    test "hashes the original bytes of a header that is not in the shortest encoding" do
+      for {era, era_index, size} <- [{:alonzo, 5, 15}, {:babbage, 6, 10}, {:conway, 7, 10}],
+          {name, raw_header} <- raw_headers(size) do
+        # A decoded header does not give these bytes again.
+        {:ok, header, ""} = CBOR.decode(raw_header)
+        assert CBOR.encode(header) != raw_header, "#{name} is the shortest encoding"
+
+        # [era_index, [header, bodies, witness sets, auxiliary data, invalid transactions]]
+        block = <<0x82, era_index, 0x85, raw_header::binary, 0x80, 0x80, 0xA0, 0x80>>
+
+        assert {:ok, %RollForward{header: header}} = Response.decode(roll_forward_of(block))
+        assert %Header{era: ^era, block_number: 10, slot_number: 20, block_body_size: 4} = header
+
+        expected_hash = raw_header |> Xander.Blake2b.hash256() |> Base.encode16(case: :lower)
+        assert header.hash == expected_hash, "#{era}: #{name}"
+      end
+    end
+
+    # Encodings of the header [header_body, signature] that are longer than
+    # necessary. The header body has the given number of fields.
+    defp raw_headers(size) do
+      body_size_index = if size == 15, do: 7, else: 6
+
+      # Block number, slot, hash of the previous block, and the other fields,
+      # in the shortest encoding: integers below 24 and a byte string.
+      hash = <<0x44, 0xAA, 0xBB, 0xCC, 0xDD>>
+      fields = [<<10>>, <<20>>, hash | List.duplicate(<<0>>, size - 3)]
+      fields = List.replace_at(fields, body_size_index, <<4>>)
+      body = fn fields -> <<0x80 + size, Enum.join(fields)::binary>> end
+      signature = <<0x42, 0x01, 0x02>>
+
+      with_field = fn index, field ->
+        <<0x82, body.(List.replace_at(fields, index, field))::binary, signature::binary>>
+      end
+
+      shortest_body = body.(fields)
+      <<_array_header, items::binary>> = shortest_body
+
+      [
+        {"block number with 1 more byte", with_field.(0, <<0x18, 10>>)},
+        {"slot with 2 more bytes", with_field.(1, <<0x19, 20::16>>)},
+        {"slot with 4 more bytes", with_field.(1, <<0x1A, 20::32>>)},
+        {"block body size with 8 more bytes", with_field.(body_size_index, <<0x1B, 4::64>>)},
+        {"last field with 1 more byte", with_field.(size - 1, <<0x18, 0>>)},
+        {"byte string with a 1-byte length", with_field.(2, <<0x58, 4, 0xAABBCCDD::32>>)},
+        {"byte string with a 4-byte length", with_field.(2, <<0x5A, 4::32, 0xAABBCCDD::32>>)},
+        {"indefinite-length byte string",
+         with_field.(2, <<0x5F, 0x42, 0xAA, 0xBB, 0x42, 0xCC, 0xDD, 0xFF>>)},
+        {"header body with a 1-byte length",
+         <<0x82, 0x98, size, items::binary, signature::binary>>},
+        {"indefinite-length header body", <<0x82, 0x9F, items::binary, 0xFF, signature::binary>>},
+        {"signature with a 2-byte length", <<0x82, shortest_body::binary, 0x59, 2::16, 1, 2>>},
+        {"header with a 2-byte length",
+         <<0x99, 2::16, shortest_body::binary, signature::binary>>},
+        {"indefinite-length header", <<0x9F, shortest_body::binary, signature::binary, 0xFF>>}
+      ]
+    end
+
+    test "decodes the slot and the hash of a block from the preview network" do
+      # Block 2344119 of the preview network.
+      block_bytes =
+        File.read!(Path.join(__DIR__, "../../fixtures/preview_conway_block_2344119.cbor"))
+
+      header = %CBOR.Tag{
+        tag: @encoded_cbor_data_tag,
+        value: %CBOR.Tag{tag: :bytes, value: block_bytes}
+      }
+
+      tip = [[1, %CBOR.Tag{tag: :bytes, value: :crypto.strong_rand_bytes(32)}], 1]
+
+      assert {:ok, %RollForward{header: header}} = Response.decode(CBOR.encode([2, header, tip]))
+
+      assert %Header{
+               block_number: 2_344_119,
+               slot_number: 55_817_869,
+               hash: "042de2dfc51479af9b5947812c9ed21c0b91bb066defaf8aba67439d303639a3"
+             } = header
     end
 
     test "decodes the transactions of a conway era block" do

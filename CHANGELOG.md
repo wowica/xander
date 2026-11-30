@@ -9,6 +9,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Xander.ChainSync` resumes from the last block passed to `handle_block/2`
+after a reconnect, instead of syncing again from the `sync_from` option. It
+keeps the points of the last blocks and sends some of them in
+msgFindIntersect, back to the point k = 2160 blocks before the newest one.
+When the newest of them is not on the node's chain, `handle_rollback/2` is
+called with the intersection point, which can be older than the newest point
+that both chains have. The blocks of the node's chain after it are then passed
+to `handle_block/2`, also those that were passed before and are still on the
+chain, so a client must implement `handle_rollback/2`. When none of them
+is on the node's chain, the process stops with
+`{:shutdown, :intersection_not_found}`. But if `handle_block/2` and
+`handle_rollback/2` were not called yet, and `sync_from` is not
+`{:points, points}`, the process logs an error, connects again after 5 seconds
+and uses `sync_from` again.
+- Blocks passed to `Xander.ChainSync.handle_block/2` include their
+`:slot_number` and `:block_hash` (the hex encoded Blake2b-256 hash of the
+block header). `Xander.ChainSync.Response.Header` has new `:slot_number` and
+`:hash` fields.
+- `sync_from: {:points, [{slot, block_hash}, ...]}` option for
+`Xander.ChainSync`, to resume from a checkpoint stored by the client, e.g.
+after a restart of the application. The points can be in any order. Up to 1,000
+points are all sent to the node before the first call of `handle_block/2` or
+`handle_rollback/2`, so syncing starts after the newest one that is on the
+node's chain. Of a longer list, only the newest 900 points and at most 100 of
+the older ones are sent.
+- `:max_in_flight` option for `Xander.ChainSync`, the number of msgRequestNext
+pipelined to the node (default 1).
+- `Xander.Messages.find_intersection/1`, which builds a msgFindIntersect with
+several points, and `Xander.ChainSync.Intersection.find_intersection/3`,
+which sends it.
+- `Xander.Blake2b`, a Blake2b-256 implementation about 20 times faster than
+the `blake2` package. It is used for transaction and block hashes.
 - `Xander.ChainSync` decodes the transactions of Conway era blocks. Blocks
 passed to `handle_block/2` now include a `:transactions` key with a list of
 `Xander.ChainSync.Transaction` structs (`nil` for Alonzo and Babbage blocks).
@@ -36,6 +68,14 @@ connections (via `:gen_tcp`) and SSL connections (via `:ssl`).
 
 ### Changed
 
+- `Xander.ChainSync` handles each reply from the node in its own event, with
+the socket in active mode, instead of reading blocks in a loop while catching
+up. One read from the socket can hold several replies, for example when
+`:max_in_flight` is more than 1. The process goes back to its mailbox after each
+of them, so `:sys.get_state/1` and other system messages are handled between
+blocks. The `new_blocks` state is renamed to `syncing`, and the `catching_up`
+state now only finds the intersection.
+- The `blake2` package is no longer a dependency. `Xander.Blake2b` replaces it.
 - `Xander.ChainSync` with `sync_from: :conway` now syncs from the start of the
 Conway era on the preprod and preview networks, in addition to mainnet. On
 other networks, `start_link/2` logs an error and returns `:ignore`.
@@ -55,6 +95,14 @@ transport-specific logic.
 
 ### Fixed
 
+- Fix `Xander.ChainSync` treating any reply to msgFindIntersect that it could
+not decode, such as a reply split across two socket reads, as
+msgIntersectNotFound. The reply is now read until it is complete, and only
+msgIntersectNotFound gives `{:error, :intersection_not_found}`. After other
+errors, ChainSync connects again and keeps the points to resume from.
+- Fix `Xander.ChainSync` crashing with a `FunctionClauseError` on
+`:gen_statem.call/2` while connected or syncing. It now replies
+`{:error, :not_supported}`.
 - Fix `Xander.ChainSync` stalling, and dropping a block, when the node replies
 to msgRequestNext with msgAwaitReply before reaching the tip of the chain.
 Nodes send msgAwaitReply whenever they have no block ready (Dingo does so
