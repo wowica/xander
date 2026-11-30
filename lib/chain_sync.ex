@@ -132,6 +132,14 @@ defmodule Xander.ChainSync do
         When the newest point is not on the chain, `c:handle_rollback/2` is
         invoked with the newest one that is. When none of them is, the
         process stops with `{:shutdown, :intersection_not_found}`.
+
+        The state of the client must be at the newest of the points. Give at
+        most 1,000 points. Of a longer list, only the newest 900 points and at
+        most 100 of the older ones are sent to the node. These are equally
+        spaced, back to the oldest one. The node then can roll back to an
+        older point than the newest given one that is on its chain. If the
+        points of a longer list are of several forks, the process can also
+        stop although one of the points is on the node's chain.
       * anything else - the node's current tip.
     * `:max_in_flight` - the number of msgRequestNext sent without waiting
       for their replies (pipelining). Defaults to #{@default_max_in_flight}.
@@ -142,7 +150,8 @@ defmodule Xander.ChainSync do
   When the connection to the node is lost, the process connects again and
   resumes from the last block passed to `c:handle_block/2`, or from the point
   of the last `c:handle_rollback/2` after it. Before the first of these calls,
-  it resumes from the point that it started from.
+  it resumes from the point that it started from. With
+  `sync_from: {:points, points}`, it sends the given points again.
 
   The node can reply that none of the points to resume from is on its chain.
   What the process then does depends on `:sync_from` and on the client:
@@ -222,7 +231,14 @@ defmodule Xander.ChainSync do
 
         case parse_points(points) do
           {:ok, points} ->
-            data = %__MODULE__{data | recent_points: RecentPoints.new(points)}
+            # The points are in recent_points, which keeps all of them until the
+            # first event. sync_from would keep them for the life of the process.
+            data = %__MODULE__{
+              data
+              | sync_from: {:points, []},
+                recent_points: RecentPoints.new(points)
+            }
+
             :gen_statem.start_link({:local, __MODULE__}, __MODULE__, data, [])
 
           :error ->
@@ -257,8 +273,12 @@ defmodule Xander.ChainSync do
 
   defp parse_points(_points), do: :error
 
+  # A slot has 64 bits. The size of a larger number in CBOR has no limit, so the
+  # points could be too large for one multiplexer segment.
+  @max_slot 0xFFFFFFFFFFFFFFFF
+
   defp parse_point({slot, block_hash})
-       when is_integer(slot) and slot >= 0 and is_binary(block_hash) do
+       when is_integer(slot) and slot >= 0 and slot <= @max_slot and is_binary(block_hash) do
     case Base.decode16(block_hash, case: :mixed) do
       {:ok, <<_::binary-size(32)>> = bytes} -> {:ok, {slot, Base.encode16(bytes, case: :lower)}}
       _ -> :error
@@ -360,8 +380,9 @@ defmodule Xander.ChainSync do
   # The first connection finds the intersection with the sync_from target.
   # After a reconnect, the intersection is found with the points of the last
   # blocks passed to the client, so that syncing resumes from the last of
-  # them. Before the first event, the only recent point is the target of the
-  # first connection. A new target would skip blocks when it is the tip.
+  # them. Before the first event, the recent points are the target of the first
+  # connection, or the points of sync_from: {:points, points}. A new target
+  # would skip blocks when it is the tip.
   def catching_up(:internal, :find_intersection, %__MODULE__{} = data) do
     resuming? = not RecentPoints.empty?(data.recent_points)
 
@@ -390,10 +411,13 @@ defmodule Xander.ChainSync do
   # not dropped.
   defp resume_points_not_found(%__MODULE__{} = data) do
     if data.event_passed? or match?({:points, _}, data.sync_from) do
+      # There can be 1,000 points, so only the newest and the oldest are logged.
+      points = resume_points(data)
+
       Logger.error(
-        "Could not resume chain sync: none of the points to resume from " <>
-          "is on the node's chain. Points: " <>
-          inspect(RecentPoints.intersect_points(data.recent_points))
+        "Could not resume chain sync: none of the points sent to the node is on its chain. " <>
+          "Number of points: #{length(points)}, newest: #{inspect(hd(points))}, " <>
+          "oldest: #{inspect(List.last(points))}"
       )
 
       _ = Transport.close(data.transport, data.socket)
@@ -419,7 +443,7 @@ defmodule Xander.ChainSync do
         {:ok, %__MODULE__{data | recent_points: RecentPoints.new([point])}}
       end
     else
-      points = RecentPoints.intersect_points(data.recent_points)
+      points = resume_points(data)
 
       Logger.debug("Resuming chain sync from #{inspect(RecentPoints.newest(data.recent_points))}")
 
@@ -429,6 +453,13 @@ defmodule Xander.ChainSync do
       end
     end
   end
+
+  # Before the first event, the recent points can be far apart or of several
+  # forks (sync_from: {:points, points}), so all of them are sent, up to 1,000.
+  defp resume_points(%__MODULE__{event_passed?: false} = data),
+    do: RecentPoints.start_points(data.recent_points)
+
+  defp resume_points(%__MODULE__{} = data), do: RecentPoints.intersect_points(data.recent_points)
 
   defp target_point(%IntersectionTarget{block_bytes: nil}), do: :origin
 

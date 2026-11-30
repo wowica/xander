@@ -11,6 +11,11 @@ defmodule Xander.ChainSync.RecentPoints do
   Rollbacks on Cardano are at most k = 2160 blocks deep, so only the newest
   2161 points are used. Older points are not removed immediately: up to 4322
   points are kept.
+
+  Before the first block or rollback, the points are the ones that syncing
+  starts from. They can be of any blocks, for example of one block for each
+  epoch, or of several forks. So all the given points are kept until then, and
+  `start_points/1` gives the ones to send to the node.
   """
 
   # The newest point and the k = 2160 points before it.
@@ -29,6 +34,13 @@ defmodule Xander.ChainSync.RecentPoints do
   @intersect_offsets Enum.to_list(0..9) ++
                        for(doubling <- 0..7, n <- 10..19, do: Bitwise.bsl(n, doubling))
 
+  # The points sent in msgFindIntersect before the first block or rollback. A
+  # point has at most 44 bytes (a 64-bit slot and a 32-byte hash), so 1,000
+  # points have at most 44,005 bytes. These fit in one multiplexer segment
+  # (65,535 bytes), and one third of it is free.
+  @newest_start_points 900
+  @older_start_points 100
+
   defstruct points: [], size: 0
 
   @type point :: {non_neg_integer(), String.t()} | :origin
@@ -36,10 +48,11 @@ defmodule Xander.ChainSync.RecentPoints do
   @type t :: %__MODULE__{points: [point()], size: non_neg_integer()}
 
   @doc """
-  Returns the recent points made of the given points, newest first.
+  Returns the recent points made of the given points, newest first. All of them
+  are kept until the first `push/2` or `rollback/2`.
   """
   @spec new([point()]) :: t()
-  def new(points \\ []), do: trim(%__MODULE__{points: points, size: length(points)})
+  def new(points \\ []), do: %__MODULE__{points: points, size: length(points)}
 
   @doc """
   Returns true when no point is known.
@@ -71,13 +84,28 @@ defmodule Xander.ChainSync.RecentPoints do
     rollback_slot = slot(point)
 
     case Enum.drop_while(points, &(slot(&1) > rollback_slot)) do
-      [^point | _] = kept -> new(kept)
-      kept -> new([point | kept])
+      [^point | _] = kept -> kept |> new() |> trim()
+      kept -> [point | kept] |> new() |> trim()
     end
   end
 
   @doc """
-  Returns the points to send in msgFindIntersect, newest first.
+  Returns the points to send in msgFindIntersect before the first block or
+  rollback, newest first.
+
+  These are all the points, up to 1,000. Of more points, these are the newest
+  900 and at most 100 of the older ones, equally spaced, back to the oldest one.
+  """
+  @spec start_points(t()) :: [point()]
+  def start_points(%__MODULE__{points: points}) do
+    {newest, older} = Enum.split(points, @newest_start_points)
+    spacing = ceil(length(older) / @older_start_points)
+    newest ++ (older |> Enum.reverse() |> Enum.take_every(spacing) |> Enum.reverse())
+  end
+
+  @doc """
+  Returns the points to send in msgFindIntersect after the first block or
+  rollback, newest first.
 
   These are the newest 20 points, then 10 points for each doubling of the
   offset from the newest point, back to offset 2160, or to the oldest point

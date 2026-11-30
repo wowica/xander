@@ -26,7 +26,8 @@ defmodule FollowDaChain do
 
       ## Points of the last blocks handled, in any order, e.g. a checkpoint
       ## stored from the :slot_number and :block_hash of each block. Syncing
-      ## resumes after the newest of them that is on the chain.
+      ## resumes after the newest of them that is on the chain (give at most
+      ## 1,000 points).
       # sync_from: {:points, [{55814394, "bdd4baa2c81d0500a695f836332193ea06c2ce364e585057142220fc0782144c"}]}
     ]
 

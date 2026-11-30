@@ -37,6 +37,86 @@ defmodule Xander.ChainSync.RecentPointsTest do
     assert point(10_000 - 2160) in RecentPoints.intersect_points(recent)
   end
 
+  describe "start_points/1" do
+    # Points of blocks 1..count, newest first.
+    defp given_points(count), do: Enum.map(count..1//-1, &point/1)
+
+    test "returns all the points, up to 1,000" do
+      for count <- [1, 2, 88, 89, 899, 900, 901, 999, 1_000] do
+        recent = RecentPoints.new(given_points(count))
+        assert RecentPoints.start_points(recent) == given_points(count)
+      end
+    end
+
+    test "returns the newest 900 points and at most 100 of the older ones of more than 1,000" do
+      for {count, spacing} <- [
+            {1_001, 2},
+            {1_100, 2},
+            {1_101, 3},
+            {5_000, 41},
+            {10_900, 100},
+            {10_901, 101}
+          ] do
+        sent = count |> given_points() |> RecentPoints.new() |> RecentPoints.start_points()
+        offsets = for {slot, _hash} <- sent, do: count - div(slot, 20)
+
+        assert length(sent) <= 1_000
+
+        # The older ones are equally spaced, back to the oldest one.
+        older = Enum.reverse((count - 1)..900//-spacing)
+        assert offsets == Enum.concat(0..899, older)
+      end
+    end
+
+    test "keeps all the points until the first one is added or rolled back" do
+      recent = RecentPoints.new(given_points(5_000))
+      unknown = {98_001, String.duplicate("f", 64)}
+
+      for {recent, newest, next} <- [
+            {RecentPoints.push(recent, point(5_001)), point(5_001), 5_000},
+            {RecentPoints.rollback(recent, point(4_900)), point(4_900), 4_899},
+            {RecentPoints.rollback(recent, unknown), unknown, 4_900}
+          ] do
+        # The newest point and the k = 2160 points before it.
+        assert recent.points == [newest | Enum.map(next..(next - 2_159)//-1, &point/1)]
+        assert recent.size == 2_161
+      end
+
+      # All the points older than the rollback point are known until then.
+      assert RecentPoints.rollback(recent, point(3)).points == given_points(3)
+    end
+
+    # The size of a multiplexer segment is a 16-bit field, so a larger
+    # message would be corrupted.
+    test "returns few enough points for one multiplexer segment" do
+      max_slot = 0xFFFFFFFFFFFFFFFF
+
+      for count <- [1_000, 1_001, 1_100, 5_000] do
+        points =
+          for n <- 0..(count - 1),
+              do: {max_slot - n, Base.encode16(:crypto.strong_rand_bytes(32), case: :lower)}
+
+        sent = points |> RecentPoints.new() |> RecentPoints.start_points()
+
+        message =
+          sent
+          |> Enum.map(fn {slot, hash} -> {slot, Base.decode16!(hash, case: :lower)} end)
+          |> Messages.find_intersection()
+
+        assert <<_timestamp::32, _protocol::16, size::16, payload::binary>> = message
+        assert byte_size(payload) == size
+        assert size <= 44_005
+
+        assert {:ok, [4, decoded], ""} = CBOR.decode(payload)
+
+        decoded =
+          for [slot, %{value: hash}] <- decoded, do: {slot, Base.encode16(hash, case: :lower)}
+
+        assert decoded == sent
+      end
+    end
+  end
+
   describe "rollback/2" do
     test "drops the points newer than the rollback point" do
       recent = points_up_to(5) |> RecentPoints.rollback(point(3))

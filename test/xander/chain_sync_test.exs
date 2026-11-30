@@ -422,7 +422,18 @@ defmodule Xander.ChainSyncTest do
     end
 
     test "ignores start when sync_from is {:points, points} with invalid points" do
-      for points <- [[], [{1, "not a hash"}], [{-1, String.duplicate("ab", 32)}], :invalid] do
+      hash = String.duplicate("ab", 32)
+      # The slot of a block is a 64-bit number.
+      too_large = {0x10000000000000000, hash}
+
+      for points <- [
+            [],
+            [{1, "not a hash"}],
+            [{-1, hash}],
+            [too_large],
+            [{1, hash}, too_large],
+            :invalid
+          ] do
         log =
           capture_log(fn ->
             assert :ignore ==
@@ -575,6 +586,35 @@ defmodule Xander.ChainSyncTest do
     end
 
     def close(_socket), do: :ok
+  end
+
+  # Acts as a node that has the points of :node_points on its chain: replies to
+  # msgFindIntersect with the first of the sent points that is one of them.
+  defmodule IntersectNodeClient do
+    def send(_socket, data) do
+      Kernel.send(self(), {:sent, data})
+      <<_timestamp::32, _protocol::16, size::16, payload::binary-size(size), _::binary>> = data
+      Process.put(:node_request, CBOR.decode(payload))
+      :ok
+    end
+
+    def recv(_socket, 0, _timeout) do
+      {:ok, [4, points], ""} = Process.get(:node_request)
+      tip = [[150_000_000, %CBOR.Tag{tag: :bytes, value: <<0::256>>}], 200]
+
+      reply =
+        case Enum.find(points, &on_chain?/1) do
+          nil -> CBOR.encode([6, tip])
+          point -> CBOR.encode([5, point, tip])
+        end
+
+      {:ok, <<0::32, 5::16, byte_size(reply)::16, reply::binary>>}
+    end
+
+    def close(_socket), do: :ok
+
+    defp on_chain?([slot, %CBOR.Tag{tag: :bytes, value: hash}]),
+      do: {slot, Base.encode16(hash, case: :lower)} in Process.get(:node_points)
   end
 
   defmodule RecordingSetoptsModule do
@@ -1286,6 +1326,240 @@ defmodule Xander.ChainSyncTest do
 
         assert log =~ "Could not resume chain sync"
       end
+    end
+
+    test "finds the only given point that is on the node's chain" do
+      for {count, offset} <- [{20, 12}, {40, 21}, {1_000, 777}, {1_000, 999}] do
+        points = given_points(count)
+        point = Enum.at(points, offset)
+
+        data = started_with(points)
+        assert {:syncing, ^points, data} = connect(data, [point])
+        assert_one_rollback(data, point)
+      end
+    end
+
+    # For example, one point for each epoch.
+    test "finds the newest given point that is on the node's chain when the points are sparse" do
+      points = given_points(600) |> Enum.take_every(3)
+
+      for {point, offset} <- Enum.with_index(points), offset > 0 do
+        data = started_with(points)
+        assert {:syncing, ^points, data} = connect(data, Enum.drop(points, offset))
+        assert_one_rollback(data, point)
+      end
+    end
+
+    test "finds the newest given point that is on the node's chain when they are of forks" do
+      # The forks have blocks in the same slots.
+      forks = for fork <- 1..3, do: given_points(60, fork)
+
+      for fork <- forks, offset <- [1, 20, 21, 37, 58] do
+        data = forks |> Enum.concat() |> started_with()
+        assert {:syncing, sent, data} = connect(data, Enum.drop(fork, offset))
+        assert Enum.sort(sent) == forks |> Enum.concat() |> Enum.sort()
+        assert_one_rollback(data, Enum.at(fork, offset))
+      end
+    end
+
+    test "sends all the points, up to 1,000, on each connection before the first event" do
+      for count <- [1, 2, 88, 89, 999, 1_000] do
+        points = given_points(count)
+        newest = hd(points)
+        data = started_with(points)
+
+        # Lost before the first reply, and then after the skipped rollback.
+        assert {:syncing, ^points, data} = connect(data, points)
+        assert {:syncing, ^points, data} = data |> lose_connection() |> connect(points)
+        data = data |> deliver([build_roll_backward_to(newest)]) |> lose_connection()
+
+        # Lost before the reply to msgFindIntersect.
+        {result, _log} =
+          with_log(fn -> ChainSync.catching_up(:internal, :find_intersection, data) end)
+
+        {:next_state, :disconnected, %ChainSync{} = data, _actions} = result
+        assert [find_intersect] = sent_requests()
+        assert find_intersect_points(find_intersect) == points
+
+        # Lost after an older point was found, and before its rollback.
+        oldest = List.last(points)
+        assert {:syncing, ^points, data} = connect(data, [oldest])
+        refute data.event_passed?
+
+        assert {:syncing, ^points, data} = data |> lose_connection() |> connect(points)
+        deliver(data, [build_roll_backward_to(newest), build_roll_forward_response(9_999, 4)])
+        refute_received {:rollback_received, _}
+        assert_received {:block_received, %{block_number: 9_999}}
+        flush_mailbox()
+      end
+    end
+
+    test "sends a selection of more than 1,000 points on each connection before the first event" do
+      for count <- [1_001, 5_000] do
+        points = given_points(count)
+        oldest = List.last(points)
+
+        data = started_with(points)
+        assert {:syncing, sent, data} = connect(data, points)
+        assert length(sent) in 901..1_000
+        assert Enum.take(sent, 900) == Enum.take(points, 900)
+        assert List.last(sent) == oldest
+        assert sent -- points == []
+
+        assert {:syncing, ^sent, data} = data |> lose_connection() |> connect([oldest])
+        assert_one_rollback(data, oldest)
+      end
+    end
+
+    test "sends the points of intersect_points/1 after the first event" do
+      points = given_points(1_000)
+      newest = hd(points)
+
+      first_events = [
+        [build_roll_backward_to(newest), build_roll_forward_response(1_001, 4)],
+        [build_roll_forward_response(1_001, 4)],
+        [build_roll_backward_to(Enum.at(points, 5))],
+        # The second rollback to the newest point is passed to the client.
+        [build_roll_backward_to(newest), build_roll_backward_to(newest)]
+      ]
+
+      for messages <- first_events do
+        data = started_with(points)
+        assert {:syncing, ^points, data} = connect(data, points)
+        data = deliver(data, messages)
+        assert data.event_passed?
+
+        expected =
+          data.recent_points.points |> RecentPoints.new() |> RecentPoints.intersect_points()
+
+        assert length(expected) < 88
+
+        for _ <- 1..2, reduce: data do
+          data ->
+            assert {:syncing, ^expected, data} = data |> lose_connection() |> connect(points)
+            data
+        end
+      end
+    end
+
+    # The points before the found one must not be lost, because the node's
+    # chain can change again.
+    test "keeps the given points that are older than the first rollback" do
+      points = given_points(5_000)
+      found = Enum.at(points, 4_990)
+
+      data = started_with(points)
+      assert {:syncing, _sent, data} = connect(data, points)
+      data = data |> deliver([build_roll_backward_to(found)]) |> lose_connection()
+
+      expected = Enum.drop(points, 4_990)
+      assert {:syncing, ^expected, _data} = connect(data, points)
+    end
+
+    test "accepts the largest slot" do
+      point = {0xFFFFFFFFFFFFFFFF, hash_of(0, 1)}
+      assert started_with([point]).recent_points.points == [point]
+    end
+
+    test "uses the same memory after the first event for each number of points" do
+      [size, size] =
+        for count <- [5_000, 20_000] do
+          data = started_with(given_points(count))
+          assert data.recent_points.size == count
+
+          %ChainSync{} = data = deliver(data, [build_roll_forward_response(9_999, 4)])
+          flush_mailbox()
+          :erts_debug.flat_size(%ChainSync{data | state: nil, socket: nil})
+        end
+    end
+
+    test "logs how many points were sent, the newest and the oldest, when it stops" do
+      assert stop_log(started_with(given_points(1))) =~ stop_message(1, 1, 1)
+      assert stop_log(started_with(given_points(1_000))) =~ stop_message(1_000, 1_000, 1)
+      assert stop_log(started_with(given_points(5_000))) =~ stop_message(1_000, 5_000, 1)
+
+      # After the first event, with a sync_from that is not {:points, points}.
+      log = stop_log(sync_and_disconnect(30))
+      assert log =~ "Number of points: 26, newest: #{inspect(block_point(30))}, "
+      assert log =~ "oldest: #{inspect(block_point(0))}\n"
+    end
+
+    # Points of blocks 1..count, newest first. Each fork has its own hashes.
+    defp given_points(count, fork \\ 0),
+      do: for(n <- count..1//-1, do: {block_slot(n), hash_of(fork, n)})
+
+    defp hash_of(fork, n), do: Base.encode16(<<fork::128, n::128>>, case: :lower)
+
+    # The data of a process that is started with the given points, in any order.
+    defp started_with(points) do
+      {%ChainSync{} = data, _log} =
+        with_log(fn ->
+          {:ok, pid} =
+            ChainSync.start_link(TestHandler,
+              network: :preview,
+              path: "/tmp/nonexistent.socket",
+              port: 0,
+              type: :socket,
+              sync_from: {:points, Enum.shuffle(points)}
+            )
+
+          {:disconnected, %ChainSync{} = data} = :sys.get_state(pid)
+          GenServer.stop(pid)
+          data
+        end)
+
+      queued = queued_data()
+
+      %ChainSync{
+        data
+        | client_module: queued.client_module,
+          transport: queued.transport,
+          socket: queued.socket,
+          state: queued.state,
+          in_flight: 1
+      }
+    end
+
+    # Connects to a node that has the given points on its chain. Returns the
+    # points that it received.
+    defp connect(%ChainSync{transport: %Transport{} = transport} = data, node_points) do
+      Process.put(:node_points, MapSet.new(node_points))
+      transport = %{transport | client: IntersectNodeClient}
+      data = %ChainSync{data | transport: transport, socket: make_ref()}
+      result = ChainSync.catching_up(:internal, :find_intersection, data)
+      assert {:next_state, :syncing, %ChainSync{} = data} = result
+      assert [find_intersect, request] = sent_requests()
+      assert request == next_request()
+      data = %ChainSync{data | transport: %{transport | client: QueuedRecvClient}}
+      {:syncing, find_intersect_points(find_intersect), data}
+    end
+
+    # The client gets exactly one rollback, to the given point, and then blocks.
+    defp assert_one_rollback(data, {slot, hash} = point) do
+      deliver(data, [
+        build_roll_backward_to(point),
+        build_roll_forward_response(9_998, 4),
+        build_roll_forward_response(9_999, 4)
+      ])
+
+      assert_received {:rollback_received, %{slot_number: ^slot, block_hash: ^hash}}
+      refute_received {:rollback_received, _}
+      assert_received {:block_received, %{block_number: 9_998}}
+      assert_received {:block_received, %{block_number: 9_999}}
+      flush_mailbox()
+    end
+
+    defp stop_log(data) do
+      assert {:stop, {:shutdown, :intersection_not_found}, log} =
+               find_intersection_with_no_point(data)
+
+      log
+    end
+
+    defp stop_message(count, newest, oldest) do
+      "none of the points sent to the node is on its chain. Number of points: #{count}, " <>
+        "newest: #{inspect({block_slot(newest), hash_of(0, newest)})}, " <>
+        "oldest: #{inspect({block_slot(oldest), hash_of(0, oldest)})}\n"
     end
   end
 
