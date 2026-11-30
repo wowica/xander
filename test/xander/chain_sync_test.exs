@@ -4,6 +4,7 @@ defmodule Xander.ChainSyncTest do
   import ExUnit.CaptureLog
 
   alias Xander.ChainSync
+  alias Xander.ChainSync.MessageBuffer
   alias Xander.ChainSync.RecentPoints
   alias Xander.ChainSync.Response.RollForward
   alias Xander.Transport
@@ -822,12 +823,23 @@ defmodule Xander.ChainSyncTest do
 
   defp tcp(data, bytes), do: {:tcp, data.socket, bytes}
 
-  # Sends each message to the syncing state, as separate socket reads.
+  # Sends each message to the syncing state, as separate socket reads. Before
+  # the next read, the process handles the messages of the last one.
   defp deliver(data, messages) do
     Enum.reduce(messages, data, fn bytes, data ->
       assert {:next_state, :syncing, data} = ChainSync.syncing(:info, tcp(data, bytes), data)
-      data
+      handle_rest_of_read(data)
     end)
+  end
+
+  defp handle_rest_of_read(%ChainSync{socket: socket} = data) do
+    receive do
+      {:next_message, ^socket} = message ->
+        assert {:next_state, :syncing, data} = ChainSync.syncing(:info, message, data)
+        handle_rest_of_read(data)
+    after
+      0 -> data
+    end
   end
 
   defp flush_mailbox do
@@ -1722,9 +1734,426 @@ defmodule Xander.ChainSyncTest do
       data =
         deliver(data, [build_roll_forward_response(1, 4) <> build_roll_forward_response(2, 4)])
 
-      assert sent_requests() == [next_request() <> next_request()]
+      assert sent_requests() == [next_request(), next_request()]
       assert data.in_flight == 3
       assert data.state.count == 2
+    end
+  end
+
+  # Sends :max_sends messages (given in the process dictionary), then fails.
+  defmodule FailingSendClient do
+    defdelegate recv(socket, length, timeout), to: QueuedRecvClient
+    defdelegate close(socket), to: RecordingCloseClient
+
+    def send(socket, data) do
+      case Process.get(:max_sends) do
+        0 ->
+          Kernel.send(self(), :send_failed)
+          {:error, :closed}
+
+        max_sends ->
+          Process.put(:max_sends, max_sends - 1)
+          QueuedRecvClient.send(socket, data)
+      end
+    end
+  end
+
+  defmodule FailingSetoptsModule do
+    def setopts(_socket, _opts), do: {:error, :einval}
+  end
+
+  defmodule StopAtRollbackHandler do
+    use Xander.ChainSync
+
+    @impl Xander.ChainSync
+    def handle_block(block, state) do
+      send(state.test_pid, {:block_received, block})
+      {:ok, :next_block, state}
+    end
+
+    @impl Xander.ChainSync
+    def handle_rollback(point, state) do
+      send(state.test_pid, {:rollback_received, point})
+      {:ok, :stop}
+    end
+  end
+
+  # Syncing, with the given number of requests in flight.
+  defp pipelined_data(max_in_flight, client_module \\ CountingHandler) do
+    %ChainSync{
+      queued_data(client_module)
+      | in_flight: max_in_flight,
+        max_in_flight: max_in_flight
+    }
+  end
+
+  defp with_client(%ChainSync{transport: %Transport{} = transport} = data, client),
+    do: %ChainSync{data | transport: %Transport{transport | client: client}}
+
+  # What the last event did, in order: the blocks and rollbacks passed to the
+  # client, the requests sent, and what wakes the process up next. This is
+  # either the socket (:armed) or the message that it sent to itself
+  # (:next_message). An event that does neither stops the sync, and an event
+  # that does both can make the process handle two messages in a row.
+  defp effects do
+    receive do
+      {:block_received, block} -> [{:block, block.block_number} | effects()]
+      {:rollback_received, %{slot_number: slot}} -> [{:rollback, slot} | effects()]
+      {:sent, data} -> Enum.map(payloads(data), &request/1) ++ effects()
+      {:setopts, [active: :once]} -> [:armed | effects()]
+      {:next_message, _socket} -> [:next_message | effects()]
+      {:closed, _socket} -> [:closed | effects()]
+      :send_failed -> [:send_failed | effects()]
+    after
+      0 -> []
+    end
+  end
+
+  defp request(payload) do
+    assert payload == next_request()
+    :request
+  end
+
+  # Delivers a read, and asserts that the state stays syncing.
+  defp read(data, bytes) do
+    assert {:next_state, :syncing, data} = ChainSync.syncing(:info, tcp(data, bytes), data)
+    data
+  end
+
+  # Delivers the message that the process sends to itself.
+  defp next_message(data) do
+    assert {:next_state, :syncing, data} =
+             ChainSync.syncing(:info, {:next_message, data.socket}, data)
+
+    data
+  end
+
+  describe "syncing/3 with several messages in one read" do
+    test "handles one message for each event, in order, and arms the socket after the last one" do
+      data = read(pipelined_data(3), Enum.map_join(1..3, &build_roll_forward_response(&1, 4)))
+      assert effects() == [{:block, 1}, :request, :next_message]
+      assert data.in_flight == 3
+      assert RecentPoints.newest(data.recent_points) == block_point(1)
+
+      data = next_message(data)
+      assert effects() == [{:block, 2}, :request, :next_message]
+      assert data.in_flight == 3
+      assert RecentPoints.newest(data.recent_points) == block_point(2)
+
+      data = next_message(data)
+      assert effects() == [{:block, 3}, :request, :armed]
+      assert data.in_flight == 3
+      assert data.state.count == 3
+    end
+
+    test "sends itself a message that has the socket" do
+      data = read(pipelined_data(2), Enum.map_join(1..2, &build_roll_forward_response(&1, 4)))
+
+      assert {:messages, messages} = Process.info(self(), :messages)
+
+      assert Enum.filter(messages, &match?({:next_message, _}, &1)) == [
+               {:next_message, data.socket}
+             ]
+    end
+
+    test "handles a rollback between blocks in its own event" do
+      bytes =
+        build_roll_forward_response(1, 4) <>
+          build_roll_backward_to(block_point(0)) <> build_roll_forward_response(2, 4)
+
+      data = read(pipelined_data(3), bytes)
+      assert effects() == [{:block, 1}, :request, :next_message]
+
+      data = next_message(data)
+      assert effects() == [{:rollback, block_slot(0)}, :request, :next_message]
+
+      data = next_message(data)
+      assert effects() == [{:block, 2}, :request, :armed]
+      assert data.recent_points.points == [block_point(2), block_point(0)]
+    end
+
+    # A msgAwaitReply does not answer its request.
+    test "handles a msgAwaitReply between blocks in its own event" do
+      bytes =
+        build_roll_forward_response(1, 4) <>
+          build_await_reply_response() <> build_roll_forward_response(2, 4)
+
+      data = read(pipelined_data(2), bytes)
+      assert effects() == [{:block, 1}, :request, :next_message]
+
+      data = next_message(data)
+      assert effects() == [:next_message]
+      assert data.in_flight == 2
+
+      data = next_message(data)
+      assert effects() == [{:block, 2}, :request, :armed]
+      assert data.in_flight == 2
+    end
+
+    test "arms the socket when a part of a message follows the complete ones" do
+      <<_header::binary-size(8), first::binary-size(22), rest::binary>> =
+        build_roll_forward_response(3, 4)
+
+      bytes =
+        build_roll_forward_response(1, 4) <>
+          build_roll_forward_response(2, 4) <> wrap_in_multiplexer(first, 5)
+
+      data = read(pipelined_data(3), bytes)
+      assert effects() == [{:block, 1}, :request, :next_message]
+
+      data = next_message(data)
+      assert effects() == [{:block, 2}, :request, :next_message]
+
+      data = next_message(data)
+      assert effects() == [:armed]
+      assert data.in_flight == 3
+
+      data = read(data, wrap_in_multiplexer(rest, 5))
+      assert effects() == [{:block, 3}, :request, :armed]
+      assert data.state.count == 3
+    end
+
+    test "arms the socket when a part of a multiplexer segment follows the complete messages" do
+      <<first::binary-size(5), rest::binary>> = build_roll_forward_response(2, 4)
+
+      data = read(pipelined_data(2), build_roll_forward_response(1, 4) <> first)
+      assert effects() == [{:block, 1}, :request, :armed]
+
+      data = read(data, rest)
+      assert effects() == [{:block, 2}, :request, :armed]
+      assert data.state.count == 2
+    end
+
+    # Each event must wake the process up exactly one time, for all the ways
+    # to divide the bytes into segments and reads.
+    test "handles all the messages, and has one wake-up for each event" do
+      stream =
+        Enum.map(1..6, &build_roll_forward_response(&1, 4))
+        |> List.insert_at(4, build_await_reply_response())
+        |> List.insert_at(2, build_await_reply_response())
+        |> Enum.join()
+
+      segmented =
+        for <<_::48, size::16, payload::binary-size(size) <- stream>>, into: <<>> do
+          split_into_segments(wrap_in_multiplexer(payload, 5), 25)
+        end
+
+      for bytes <- [stream, segmented], chunk_size <- Enum.to_list(1..160) ++ [400, 10_000] do
+        {data, effects} =
+          for chunk <- chunk_binary(bytes, chunk_size), reduce: {pipelined_data(6), []} do
+            {data, acc} ->
+              assert {:next_state, :syncing, data} =
+                       ChainSync.syncing(:info, tcp(data, chunk), data)
+
+              handle_until_armed(data, acc)
+          end
+
+        assert effects |> Enum.filter(&match?({:block, _}, &1)) |> Enum.map(&elem(&1, 1)) ==
+                 Enum.to_list(1..6)
+
+        assert Enum.count(effects, &(&1 == :request)) == 6
+        assert data.in_flight == 6
+        assert data.state.count == 6
+      end
+    end
+
+    defp handle_until_armed(data, acc) do
+      effects = effects()
+      assert Enum.count(effects, &match?({:block, _}, &1)) <= 1
+
+      case Enum.filter(effects, &(&1 in [:armed, :next_message])) do
+        [:armed] -> {data, acc ++ effects}
+        [:next_message] -> handle_until_armed(next_message(data), acc ++ effects)
+        wake_ups -> flunk("expected one wake-up, got: #{inspect(wake_ups)}")
+      end
+    end
+
+    test "does not handle the rest of the read when the client closes the connection" do
+      data = with_client(pipelined_data(2, CloseAfterBlockHandler), RecordingCloseClient)
+      data = %ChainSync{data | state: [test_pid: self()]}
+      bytes = Enum.map_join(1..2, &build_roll_forward_response(&1, 4))
+
+      assert {:next_state, :disconnected, %ChainSync{socket: nil} = data} =
+               ChainSync.syncing(:info, tcp(data, bytes), data)
+
+      assert effects() == [{:block, 1}, :closed]
+      assert data.buffer == %MessageBuffer{}
+      assert RecentPoints.newest(data.recent_points) == block_point(1)
+    end
+
+    test "does not handle the rest of the read when the client stops at a rollback" do
+      data = with_client(pipelined_data(3, StopAtRollbackHandler), RecordingCloseClient)
+      data = %ChainSync{data | recent_points: RecentPoints.new([block_point(0)])}
+
+      bytes =
+        build_roll_forward_response(1, 4) <>
+          build_roll_backward_to(block_point(0)) <> build_roll_forward_response(2, 4)
+
+      data = read(data, bytes)
+      assert effects() == [{:block, 1}, :next_message]
+
+      assert {:next_state, :disconnected, %ChainSync{socket: nil} = data} =
+               ChainSync.syncing(:info, {:next_message, data.socket}, data)
+
+      assert effects() == [{:rollback, block_slot(0)}, :closed]
+      assert data.buffer == %MessageBuffer{}
+      assert RecentPoints.newest(data.recent_points) == block_point(0)
+    end
+
+    # The node can close the connection after it sent the replies. If the rest
+    # of the read were dropped, a node that closes each connection after the
+    # first rollback and some blocks would stop the sync at the same block.
+    test "handles the rest of the read, then reconnects, when the next request can't be sent" do
+      data = with_client(pipelined_data(3), FailingSendClient)
+      Process.put(:max_sends, 1)
+
+      log =
+        capture_log(fn ->
+          data = read(data, Enum.map_join(1..3, &build_roll_forward_response(&1, 4)))
+          assert effects() == [{:block, 1}, :request, :next_message]
+
+          data = next_message(data)
+          assert effects() == [{:block, 2}, :send_failed, :next_message]
+
+          assert {:next_state, :disconnected, data, [{:state_timeout, 5_000, :retry_connect}]} =
+                   ChainSync.syncing(:info, {:next_message, data.socket}, data)
+
+          # It does not try to send again.
+          assert effects() == [{:block, 3}, :closed]
+          assert %ChainSync{socket: nil, in_flight: 0, send_error: nil} = data
+          assert RecentPoints.newest(data.recent_points) == block_point(3)
+        end)
+
+      assert log =~ "Chain sync failed: :closed"
+    end
+
+    test "reconnects when the next request can't be sent and a part of a message is left" do
+      data = with_client(pipelined_data(2), FailingSendClient)
+      Process.put(:max_sends, 0)
+
+      <<_header::binary-size(8), part::binary-size(22), _::binary>> =
+        build_roll_forward_response(2, 4)
+
+      log =
+        capture_log(fn ->
+          data = read(data, build_roll_forward_response(1, 4) <> wrap_in_multiplexer(part, 5))
+          assert effects() == [{:block, 1}, :send_failed, :next_message]
+
+          assert {:next_state, :disconnected, %ChainSync{socket: nil} = data,
+                  [{:state_timeout, 5_000, :retry_connect}]} =
+                   ChainSync.syncing(:info, {:next_message, data.socket}, data)
+
+          assert effects() == [:closed]
+          assert data.buffer == %MessageBuffer{}
+          assert RecentPoints.newest(data.recent_points) == block_point(1)
+        end)
+
+      assert log =~ "Chain sync failed: :closed"
+    end
+
+    test "reconnects at once when the next request can't be sent and the buffer is empty" do
+      data = with_client(pipelined_data(2), FailingSendClient)
+      Process.put(:max_sends, 0)
+
+      log =
+        capture_log(fn ->
+          assert {:next_state, :disconnected, %ChainSync{socket: nil, send_error: nil},
+                  [{:state_timeout, 5_000, :retry_connect}]} =
+                   ChainSync.syncing(:info, tcp(data, build_roll_forward_response(1, 4)), data)
+
+          assert effects() == [{:block, 1}, :send_failed, :closed]
+        end)
+
+      assert log =~ "Chain sync failed: :closed"
+    end
+
+    test "reconnects when the first requests can't be sent" do
+      target = block_point(0)
+      data = with_client(queued_data(), FailingSendClient)
+      # Only msgFindIntersect is sent.
+      Process.put(:max_sends, 1)
+      Process.put(:queued_recv, build_intersect_found_at(target))
+      data = %ChainSync{data | sync_from: target, in_flight: 0}
+
+      capture_log(fn ->
+        assert {:next_state, :disconnected, %ChainSync{socket: nil, send_error: nil} = data,
+                [{:state_timeout, 5_000, :retry_connect}]} =
+                 ChainSync.catching_up(:internal, :find_intersection, data)
+
+        assert RecentPoints.newest(data.recent_points) == target
+      end)
+    end
+
+    test "reconnects when the socket can't be armed after the last message" do
+      %ChainSync{transport: %Transport{} = transport} =
+        data = with_client(pipelined_data(2), RecordingCloseClient)
+
+      transport = %Transport{transport | setopts_module: FailingSetoptsModule}
+      data = %ChainSync{data | transport: transport}
+
+      log =
+        capture_log(fn ->
+          data = read(data, Enum.map_join(1..2, &build_roll_forward_response(&1, 4)))
+          assert effects() == [{:block, 1}, :next_message]
+
+          assert {:next_state, :disconnected, %ChainSync{socket: nil} = data,
+                  [{:state_timeout, 5_000, :retry_connect}]} =
+                   ChainSync.syncing(:info, {:next_message, data.socket}, data)
+
+          assert effects() == [{:block, 2}, :closed]
+          assert RecentPoints.newest(data.recent_points) == block_point(2)
+        end)
+
+      assert log =~ "Could not set the socket to active mode: :einval"
+    end
+
+    test "stops at an invalid or unexpected message, after the messages before it" do
+      invalid = wrap_in_multiplexer(CBOR.encode([99]), 5)
+      unexpected = build_intersect_found_at(block_point(0))
+
+      for {message, error} <- [{invalid, :invalid_message}, {unexpected, :unexpected_message}] do
+        capture_log(fn ->
+          data = read(pipelined_data(3), build_roll_forward_response(1, 4) <> message)
+          assert effects() == [{:block, 1}, :request, :next_message]
+
+          assert {:stop, {^error, _}, %ChainSync{socket: nil}} =
+                   ChainSync.syncing(:info, {:next_message, data.socket}, data)
+
+          assert effects() == []
+        end)
+      end
+    end
+
+    @tag capture_log: true
+    test "drops the rest of the read when the connection is closed" do
+      data = read(pipelined_data(2), Enum.map_join(1..2, &build_roll_forward_response(&1, 4)))
+      assert effects() == [{:block, 1}, :request, :next_message]
+      stale = {:next_message, data.socket}
+
+      assert {:next_state, :disconnected, %ChainSync{socket: nil} = data,
+              [{:state_timeout, 5_000, :retry_connect}]} =
+               ChainSync.syncing(:info, {:tcp_closed, data.socket}, data)
+
+      assert data.buffer == %MessageBuffer{}
+      assert RecentPoints.newest(data.recent_points) == block_point(1)
+      assert :keep_state_and_data = ChainSync.disconnected(:info, stale, data)
+      assert effects() == []
+    end
+
+    test "ignores a message to itself from a previous connection in each state" do
+      data = pipelined_data(2)
+
+      # The buffer holds a message that the stale message must not handle.
+      buffer = MessageBuffer.append(MessageBuffer.new(), build_roll_forward_response(1, 4))
+      stale = {:next_message, make_ref()}
+
+      for state <- [:disconnected, :connected, :catching_up, :syncing] do
+        socket = if state == :disconnected, do: nil, else: data.socket
+        data = %ChainSync{data | buffer: buffer, socket: socket}
+
+        assert apply(ChainSync, state, [:info, stale, data]) == :keep_state_and_data
+        assert effects() == []
+      end
     end
   end
 
@@ -1739,7 +2168,135 @@ defmodule Xander.ChainSyncTest do
     end
   end
 
+  # Waits for a message from the test in each block.
+  defmodule BlockingHandler do
+    use Xander.ChainSync
+
+    @impl Xander.ChainSync
+    def handle_block(block, state) do
+      send(state.test_pid, {:handling, block.block_number})
+
+      receive do
+        :return -> {:ok, :next_block, %{state | count: state.count + 1}}
+      end
+    end
+  end
+
+  # FakeNodeClient, but the replies reach the process as from a socket: only
+  # after the socket is set to active mode, and all the bytes that are not
+  # read yet in one read.
+  defmodule OneReadNodeClient do
+    @next_request CBOR.encode([0])
+
+    defdelegate connect(address, port, opts), to: FakeNodeClient
+    defdelegate recv(socket, length, timeout), to: FakeNodeClient
+    defdelegate close(socket), to: FakeNodeClient
+
+    def send(socket, data) do
+      requests =
+        for <<_::48, size::16, payload::binary-size(size) <- data>>,
+            payload == @next_request,
+            do: payload
+
+      {replies, rest} = Enum.split(Process.get(:fake_replies), length(requests))
+      Process.put(:fake_replies, rest)
+      Process.put(:unread, IO.iodata_to_binary([Process.get(:unread, <<>>) | replies]))
+      deliver(socket)
+    end
+
+    def setopts(socket, active: :once) do
+      Process.put(:armed, true)
+      deliver(socket)
+    end
+
+    defp deliver(socket) do
+      unread = Process.get(:unread, <<>>)
+
+      if Process.get(:armed, false) and unread != <<>> do
+        Process.put(:armed, false)
+        Process.put(:unread, <<>>)
+        Kernel.send(self(), {:tcp, socket, unread})
+      end
+
+      :ok
+    end
+  end
+
   describe "a running chain sync process" do
+    # The first read has 50 replies. The process is in handle_block/2 until
+    # the test lets it return, so a system message and a call are in its
+    # mailbox before it continues with the next block of the read.
+    test "handles system messages and calls between the blocks of one read" do
+      block_count = 120
+
+      transport = %Transport{
+        test_transport()
+        | client: OneReadNodeClient,
+          setopts_module: OneReadNodeClient,
+          connect_opts: [
+            responses: [
+              build_handshake_accept_response(),
+              build_intersect_found_at(block_point(0))
+            ],
+            replies:
+              [build_roll_backward_to(block_point(0))] ++
+                Enum.map(1..block_count, &build_roll_forward_response(&1, 4))
+          ]
+      }
+
+      data = %ChainSync{
+        client_module: BlockingHandler,
+        transport: transport,
+        network: :mainnet,
+        sync_from: block_point(0),
+        max_in_flight: 50,
+        state: %{test_pid: self(), count: 0}
+      }
+
+      {:ok, pid} = :gen_statem.start(ChainSync, data, [])
+      on_exit(fn -> Process.exit(pid, :kill) end)
+
+      for block_number <- 1..block_count do
+        assert_receive {:handling, ^block_number}, 5_000
+
+        get_state = Task.async(fn -> get_state(pid) end)
+        call = :gen_statem.send_request(pid, :any)
+        wait_for_messages(pid, [{:system, :get_state}, {:call, :any}])
+
+        # The next block waits for the test, so the replies come before it.
+        send(pid, :return)
+
+        assert {:syncing, %ChainSync{state: %{count: ^block_number}}} =
+                 Task.await(get_state, 10_000)
+
+        assert {:reply, {:error, :not_supported}} = :gen_statem.wait_response(call, 5_000)
+      end
+    end
+
+    defp get_state(pid) do
+      :sys.get_state(pid)
+    catch
+      :exit, reason -> {:exit, reason}
+    end
+
+    defp wait_for_messages(pid, expected) do
+      {:messages, messages} = Process.info(pid, :messages)
+
+      received =
+        for message <- messages, is_tuple(message) and tuple_size(message) == 3 do
+          case message do
+            {:system, _from, request} -> {:system, request}
+            {:"$gen_call", _from, request} -> {:call, request}
+            _other -> nil
+          end
+        end
+
+      if expected -- received != [] do
+        Process.sleep(1)
+        wait_for_messages(pid, expected)
+      end
+    end
+
     test "handles system messages while catching up" do
       block_count = 1_000
 

@@ -107,6 +107,9 @@ defmodule Xander.ChainSync do
     # msgRequestNext sent that the node has not replied to yet.
     in_flight: 0,
     max_in_flight: @default_max_in_flight,
+    # Why msgRequestNext could not be sent. The process first handles the
+    # complete messages that are in the buffer, and then connects again.
+    send_error: nil,
     # True until the first reply after the intersection is handled. That
     # reply rolls back to the intersection point.
     intersecting?: false,
@@ -143,7 +146,9 @@ defmodule Xander.ChainSync do
       * anything else - the node's current tip.
     * `:max_in_flight` - the number of msgRequestNext sent without waiting
       for their replies (pipelining). Defaults to #{@default_max_in_flight}.
-      A higher value can speed up syncing from a remote node.
+      A higher value can speed up syncing from a remote node. For each value,
+      the process handles the system messages and calls that are in its
+      mailbox before it handles the next reply.
 
   The remaining options are the initial state of the client module.
 
@@ -329,7 +334,7 @@ defmodule Xander.ChainSync do
     {:keep_state, data, actions}
   end
 
-  # Messages from a socket that was already closed.
+  # Messages from a connection that was already closed.
   def disconnected(:info, _message, _data), do: :keep_state_and_data
 
   def connected(
@@ -358,6 +363,9 @@ defmodule Xander.ChainSync do
   end
 
   def connected({:call, from}, _command, _data), do: not_supported(from)
+
+  # A message that the process sent to itself on a previous connection.
+  def connected(:info, {:next_message, _socket}, _data), do: :keep_state_and_data
 
   defp propose_handshake(transport, socket, version_message) do
     with :ok <- Transport.send(transport, socket, version_message),
@@ -477,23 +485,26 @@ defmodule Xander.ChainSync do
     |> transition()
   end
 
-  # The syncing state handles the node's replies to msgRequestNext, with the
-  # socket in active mode so that the process handles its mailbox (system
-  # messages, calls) between the replies. Up to max_in_flight requests are
-  # kept in flight, and a new one is sent for each reply.
+  # The syncing state handles the node's replies to msgRequestNext. Up to
+  # max_in_flight requests are kept in flight, and a new one is sent for each
+  # reply.
+  #
+  # One event handles at most one complete message, so that the process
+  # handles its mailbox (system messages, calls) between the replies. One read
+  # from the socket can hold several messages. The process then sends itself
+  # {:next_message, socket} to handle the next one, and sets the socket to
+  # active mode only when the buffer holds no more complete message.
   #
   # The node sends msgAwaitReply when it has no block ready yet, which
   # happens at the tip of the chain but also while it is still syncing. The
   # msgRollForward or msgRollBackward that follows answers the same request.
   def syncing(:info, {tcp_or_ssl, socket, bytes}, %__MODULE__{socket: socket} = data)
       when tcp_or_ssl in [:tcp, :ssl] do
-    data = %__MODULE__{data | buffer: MessageBuffer.append(data.buffer, bytes)}
-
-    data
-    |> handle_buffered_messages()
-    |> request_next()
-    |> transition()
+    handle_next_message(%__MODULE__{data | buffer: MessageBuffer.append(data.buffer, bytes)})
   end
+
+  def syncing(:info, {:next_message, socket}, %__MODULE__{socket: socket} = data),
+    do: handle_next_message(data)
 
   def syncing(:info, {tcp_or_ssl_closed, socket}, %__MODULE__{socket: socket} = data)
       when tcp_or_ssl_closed in [:tcp_closed, :ssl_closed] do
@@ -507,29 +518,27 @@ defmodule Xander.ChainSync do
     disconnect_and_retry(data)
   end
 
-  # Messages from a socket that was already closed.
+  # Messages from a connection that was already closed.
   def syncing(:info, _message, _data), do: :keep_state_and_data
 
   def syncing({:call, from}, _command, _data), do: not_supported(from)
 
   defp not_supported(from), do: {:keep_state_and_data, [{:reply, from, {:error, :not_supported}}]}
 
-  # Handles the complete messages in the buffer. There are at most as many
-  # replies as requests in flight, so this handles a bounded number of
-  # blocks before going back to the mailbox.
-  defp handle_buffered_messages(%__MODULE__{} = data) do
+  defp handle_next_message(%__MODULE__{} = data) do
+    data
+    |> handle_buffered_message()
+    |> request_next()
+    |> transition()
+  end
+
+  # Handles the first message in the buffer, if it is complete. Returns
+  # {:incomplete, data} if it is not, or the result of handle_message/2.
+  defp handle_buffered_message(%__MODULE__{} = data) do
     case MessageBuffer.next_message(data.buffer) do
-      {:incomplete, buffer} ->
-        {:ok, %__MODULE__{data | buffer: buffer}}
-
-      {:ok, message, buffer} ->
-        case handle_message(message, %__MODULE__{data | buffer: buffer}) do
-          {:ok, data} -> handle_buffered_messages(data)
-          result -> result
-        end
-
-      {:error, reason} ->
-        {:error, {:invalid_message, reason}, data}
+      {:incomplete, buffer} -> {:incomplete, %__MODULE__{data | buffer: buffer}}
+      {:ok, message, buffer} -> handle_message(message, %__MODULE__{data | buffer: buffer})
+      {:error, reason} -> {:error, {:invalid_message, reason}, data}
     end
   end
 
@@ -602,14 +611,17 @@ defmodule Xander.ChainSync do
   defp rollback_point(%{slot_number: slot, hash: hash}), do: {slot, hash}
   defp rollback_point(_origin), do: :origin
 
-  # Sends msgRequestNext until max_in_flight requests are in flight.
-  defp request_next({:ok, %__MODULE__{in_flight: in_flight, max_in_flight: max} = data})
+  # Sends msgRequestNext until max_in_flight requests are in flight. Sends
+  # nothing more after an error.
+  defp request_next(
+         {:ok, %__MODULE__{send_error: nil, in_flight: in_flight, max_in_flight: max} = data}
+       )
        when in_flight < max do
     messages = :binary.copy(Messages.next_request(), max - in_flight)
 
     case Transport.send(data.transport, data.socket, messages) do
       :ok -> {:ok, %__MODULE__{data | in_flight: max}}
-      {:error, reason} -> {:error, reason, data}
+      {:error, reason} -> {:ok, %__MODULE__{data | send_error: reason}}
     end
   end
 
@@ -617,7 +629,22 @@ defmodule Xander.ChainSync do
   defp request_next(result), do: result
 
   # Moves to the state that follows the handling of the node's replies.
-  defp transition({:ok, %__MODULE__{transport: transport, socket: socket} = data}) do
+  #
+  # While syncing, exactly one thing wakes the process up: the socket in
+  # active mode, or one {:next_message, socket} message. That message goes to
+  # the end of the mailbox, so the messages that are already there are handled
+  # before the next reply. An inserted event or a zero timeout can't replace
+  # it: gen_statem handles those before it receives from the mailbox.
+  defp transition({:ok, %__MODULE__{buffer: %MessageBuffer{payload: payload}} = data})
+       when payload != <<>> do
+    send(self(), {:next_message, data.socket})
+    {:next_state, :syncing, data}
+  end
+
+  defp transition(
+         {result, %__MODULE__{transport: transport, socket: socket, send_error: nil} = data}
+       )
+       when result in [:ok, :incomplete] do
     case Transport.setopts(transport, socket, active: :once) do
       :ok ->
         {:next_state, :syncing, data}
@@ -644,7 +671,10 @@ defmodule Xander.ChainSync do
     {:stop, error, %__MODULE__{data | socket: nil}}
   end
 
-  defp transition({:error, reason, data}) do
+  # msgRequestNext could not be sent, and the buffer holds no more complete
+  # message.
+  defp transition({result, %__MODULE__{send_error: reason} = data})
+       when result in [:ok, :incomplete] do
     Logger.error("Chain sync failed: #{inspect(reason)}")
     disconnect_and_retry(data)
   end
@@ -667,8 +697,9 @@ defmodule Xander.ChainSync do
     {:next_state, :disconnected, reset_connection(data), [retry_connect_action()]}
   end
 
-  defp reset_connection(%__MODULE__{} = data),
-    do: %__MODULE__{data | socket: nil, buffer: MessageBuffer.new(), in_flight: 0}
+  defp reset_connection(%__MODULE__{} = data) do
+    %__MODULE__{data | socket: nil, buffer: MessageBuffer.new(), in_flight: 0, send_error: nil}
+  end
 
   defp retry_connect_action, do: {:state_timeout, @retry_connect_interval, :retry_connect}
 

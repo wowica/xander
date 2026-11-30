@@ -70,9 +70,11 @@ connections (via `:gen_tcp`) and SSL connections (via `:ssl`).
 
 - `Xander.ChainSync` handles each reply from the node in its own event, with
 the socket in active mode, instead of reading blocks in a loop while catching
-up. `:sys.get_state/1` and other system messages are handled between blocks.
-The `new_blocks` state is renamed to `syncing`, and the `catching_up` state
-now only finds the intersection.
+up. One read from the socket can hold several replies, for example when
+`:max_in_flight` is more than 1. The process goes back to its mailbox after each
+of them, so `:sys.get_state/1` and other system messages are handled between
+blocks. The `new_blocks` state is renamed to `syncing`, and the `catching_up`
+state now only finds the intersection.
 - The `blake2` package is only a test dependency, used to check
 `Xander.Blake2b`.
 - `Xander.ChainSync` with `sync_from: :conway` now syncs from the start of the
