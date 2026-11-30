@@ -934,8 +934,12 @@ defmodule Xander.ChainSyncTest do
     # The client would get all the blocks since the start a second time.
     test "does not fall back to the start point when all the recent points are newer" do
       data = first_connection()
-      %ChainSync{} = data = deliver(data, [build_roll_backward_to(block_point(0))])
-      recent = Enum.reduce(1..2_161, data.recent_points, &RecentPoints.push(&2, block_point(&1)))
+
+      %ChainSync{} =
+        data =
+        deliver(data, [build_roll_backward_to(block_point(0)), build_roll_forward_response(1, 4)])
+
+      recent = Enum.reduce(2..2_161, data.recent_points, &RecentPoints.push(&2, block_point(&1)))
       flush_mailbox()
 
       Process.put(:queued_recv, build_intersect_not_found_response())
@@ -1015,6 +1019,273 @@ defmodule Xander.ChainSyncTest do
       deliver(data, [build_roll_backward_to(block_point(8))])
       {slot, hash} = block_point(8)
       assert_received {:rollback_received, %{slot_number: ^slot, block_hash: ^hash}}
+    end
+  end
+
+  defmodule StopOnRollbackHandler do
+    use Xander.ChainSync
+
+    @impl Xander.ChainSync
+    def handle_block(_block, state), do: {:ok, :next_block, state}
+
+    @impl Xander.ChainSync
+    def handle_rollback(point, state) do
+      send(state.test_pid, {:rollback_received, point})
+      {:ok, :stop}
+    end
+  end
+
+  # Connects for the first time with the tip of the node as the sync_from
+  # target.
+  defp first_connection_at_tip(%ChainSync{} = data, {slot, _hash} = tip) do
+    wire_tip = [[slot, %CBOR.Tag{tag: :bytes, value: point_bytes(tip)}], 100]
+    tip_reply = wrap_in_multiplexer(CBOR.encode([3, [], wire_tip]), 5)
+
+    # One read for the reply that has the tip.
+    Process.put(:queued_recv, tip_reply <> build_intersect_found_at(tip))
+    Process.put(:recv_chunk_size, byte_size(tip_reply))
+    data = %ChainSync{data | sync_from: nil, in_flight: 0}
+
+    assert {:next_state, :syncing, data} =
+             ChainSync.catching_up(:internal, :find_intersection, data)
+
+    Process.delete(:recv_chunk_size)
+    data
+  end
+
+  # Loses the connection, and gives the data with the socket of the next one.
+  defp lose_connection(data) do
+    {result, _log} =
+      with_log(fn -> ChainSync.syncing(:info, {:tcp_closed, data.socket}, data) end)
+
+    assert {:next_state, :disconnected, %ChainSync{} = data,
+            [{:state_timeout, 5_000, :retry_connect}]} = result
+
+    flush_mailbox()
+    %ChainSync{data | socket: make_ref()}
+  end
+
+  # Connects again to a node that has the newest of the recent points.
+  defp resume(%ChainSync{} = data) do
+    data = %ChainSync{data | socket: make_ref()}
+    newest = RecentPoints.newest(data.recent_points)
+    Process.put(:queued_recv, build_intersect_found_at(newest))
+
+    assert {:next_state, :syncing, data} =
+             ChainSync.catching_up(:internal, :find_intersection, data)
+
+    assert [find_intersect, _request] = sent_requests()
+    assert hd(find_intersect_points(find_intersect)) == newest
+    data
+  end
+
+  # Connects to a node that has none of the points that it receives.
+  defp find_intersection_with_no_point(%ChainSync{transport: %Transport{} = transport} = data) do
+    socket = {:test_response, build_intersect_not_found_response()}
+
+    data = %ChainSync{
+      data
+      | transport: %{transport | client: RecordingCloseClient},
+        socket: socket
+    }
+
+    {result, log} = with_log(fn -> ChainSync.catching_up(:internal, :find_intersection, data) end)
+    assert_received {:closed, ^socket}
+
+    case result do
+      {:next_state, :disconnected, %ChainSync{socket: nil} = data, actions} ->
+        assert actions == [{:state_timeout, 5_000, :retry_connect}]
+        {:retry, %ChainSync{data | transport: transport, socket: make_ref()}, log}
+
+      {:stop, reason, %ChainSync{socket: nil}} ->
+        {:stop, reason, log}
+    end
+  end
+
+  describe "catching_up/3 :find_intersection after a disconnect before the first event" do
+    test "retries until the node has the sync_from point" do
+      data = sync_and_disconnect(0)
+
+      assert {:retry, data, log} = find_intersection_with_no_point(data)
+      assert log =~ "Could not find the start point of chain sync"
+      assert log =~ inspect(block_point(0))
+      refute log =~ "Could not resume chain sync"
+      assert RecentPoints.empty?(data.recent_points)
+
+      assert {:retry, data, log} = find_intersection_with_no_point(data)
+      assert log =~ "Find intersection failed: :intersection_not_found"
+
+      data = first_connection(data)
+      assert [find_intersect, _request] = sent_requests()
+      assert find_intersect_points(find_intersect) == [block_point(0)]
+
+      deliver(data, [build_roll_backward_to(block_point(0)), build_roll_forward_response(1, 4)])
+      refute_received {:rollback_received, _}
+      assert_received {:block_received, %{block_number: 1}}
+    end
+
+    test "reads the tip again when the first tip is no longer on the chain" do
+      data = queued_data() |> first_connection_at_tip(block_point(32)) |> lose_connection()
+
+      assert {:retry, data, log} = find_intersection_with_no_point(data)
+      assert log =~ "Could not find the start point of chain sync"
+
+      # Block 32 of a different chain.
+      new_tip = block_point(32, 5)
+      data = first_connection_at_tip(data, new_tip)
+      assert [read_tip, find_intersect, _request] = sent_requests()
+      assert read_tip == next_request()
+      assert find_intersect_points(find_intersect) == [new_tip]
+
+      deliver(data, [build_roll_backward_to(new_tip), build_roll_forward_response(33, 5)])
+      refute_received {:rollback_received, _}
+      assert_received {:block_received, %{block_number: 33}}
+    end
+
+    # A new tip would skip the blocks made while disconnected.
+    test "resumes from the first tip when it is still on the chain" do
+      tip = block_point(32)
+      data = queued_data() |> first_connection_at_tip(tip) |> lose_connection()
+
+      # Lost before the first reply, and then after the rollback to the tip.
+      data = data |> resume() |> lose_connection()
+      data = data |> resume() |> deliver([build_roll_backward_to(tip)]) |> lose_connection()
+
+      # Lost before the reply to msgFindIntersect.
+      {result, _log} =
+        with_log(fn -> ChainSync.catching_up(:internal, :find_intersection, data) end)
+
+      assert {:next_state, :disconnected, %ChainSync{} = data, _actions} = result
+      flush_mailbox()
+
+      data = resume(data)
+      assert RecentPoints.newest(data.recent_points) == tip
+
+      deliver(data, [build_roll_backward_to(tip), build_roll_forward_response(33, 4)])
+      refute_received {:rollback_received, _}
+      assert_received {:block_received, %{block_number: 33}}
+    end
+
+    test "syncs from the origin again" do
+      data = %ChainSync{queued_data() | sync_from: :origin, in_flight: 0}
+      Process.put(:queued_recv, build_intersect_found_origin_response())
+
+      assert {:next_state, :syncing, data} =
+               ChainSync.catching_up(:internal, :find_intersection, data)
+
+      data = data |> deliver([build_roll_backward_origin_response()]) |> lose_connection()
+      assert {:retry, data, _log} = find_intersection_with_no_point(data)
+
+      Process.put(:queued_recv, build_intersect_found_origin_response())
+
+      assert {:next_state, :syncing, data} =
+               ChainSync.catching_up(:internal, :find_intersection, data)
+
+      assert [find_intersect, _request] = sent_requests()
+      assert find_intersect_points(find_intersect) == [:origin]
+
+      data = deliver(data, [build_roll_backward_origin_response()])
+      refute_received {:rollback_received, _}
+
+      # A second rollback to the origin is an event.
+      data = data |> deliver([build_roll_backward_origin_response()]) |> lose_connection()
+      assert {:stop, _reason, _log} = find_intersection_with_no_point(data)
+    end
+  end
+
+  describe "catching_up/3 :find_intersection after the first event" do
+    test "stops after a block or a rollback, also after more disconnects" do
+      tip = block_point(32)
+
+      first_events = [
+        [build_roll_backward_to(tip), build_roll_forward_response(33, 4)],
+        [build_roll_forward_response(33, 4)],
+        # Two messages in one read.
+        [build_roll_backward_to(tip) <> build_roll_forward_response(33, 4)],
+        [build_roll_backward_to(tip), build_roll_backward_to(block_point(31))],
+        # The chain changed after the intersection was found.
+        [build_roll_backward_to(block_point(31))],
+        # The second rollback to the start point is passed to the client.
+        [build_roll_backward_to(tip), build_roll_backward_to(tip)]
+      ]
+
+      for messages <- first_events do
+        data = %ChainSync{queued_data() | max_in_flight: 2}
+        data = data |> first_connection_at_tip(tip) |> deliver(messages) |> lose_connection()
+
+        # No event on the two connections that follow.
+        data = data |> resume() |> lose_connection()
+        newest = RecentPoints.newest(data.recent_points)
+        data = data |> resume() |> deliver([build_roll_backward_to(newest)]) |> lose_connection()
+
+        assert {:stop, {:shutdown, :intersection_not_found}, log} =
+                 find_intersection_with_no_point(data)
+
+        assert log =~ "Could not resume chain sync"
+        refute log =~ "Could not find the start point of chain sync"
+      end
+    end
+
+    test "stops when the first event comes after sync_from was used again" do
+      data = queued_data() |> first_connection_at_tip(block_point(32)) |> lose_connection()
+      assert {:retry, data, _log} = find_intersection_with_no_point(data)
+
+      data = first_connection_at_tip(data, block_point(40))
+
+      data =
+        data
+        |> deliver([build_roll_backward_to(block_point(40)), build_roll_forward_response(41, 4)])
+        |> lose_connection()
+
+      assert {:stop, {:shutdown, :intersection_not_found}, _log} =
+               find_intersection_with_no_point(data)
+    end
+
+    # The client closes the connection, but it got the event.
+    test "counts a block and a rollback for which the client closes the connection" do
+      tip = block_point(32)
+
+      for {client_module, message} <- [
+            {CloseAfterBlockHandler, build_roll_forward_response(33, 4)},
+            {StopOnRollbackHandler, build_roll_backward_to(block_point(31))}
+          ] do
+        data = first_connection_at_tip(queued_data(client_module), tip)
+        data = %ChainSync{data | state: %{test_pid: self()}}
+
+        assert {:next_state, :disconnected, %ChainSync{} = data} =
+                 ChainSync.syncing(:info, tcp(data, message), data)
+
+        assert {:stop, {:shutdown, :intersection_not_found}, _log} =
+                 find_intersection_with_no_point(data)
+      end
+    end
+  end
+
+  # The points are the checkpoint of the client.
+  describe "catching_up/3 :find_intersection with sync_from: {:points, points}" do
+    test "stops when none of the points is on the node's chain, also before the first event" do
+      points = [block_point(9), block_point(8)]
+
+      first_connection = %ChainSync{
+        queued_data()
+        | sync_from: {:points, points},
+          recent_points: RecentPoints.new(points),
+          in_flight: 0
+      }
+
+      Process.put(:queued_recv, build_intersect_found_at(block_point(9)))
+
+      assert {:next_state, :syncing, data} =
+               ChainSync.catching_up(:internal, :find_intersection, first_connection)
+
+      reconnect = data |> deliver([build_roll_backward_to(block_point(9))]) |> lose_connection()
+
+      for data <- [first_connection, reconnect] do
+        assert {:stop, {:shutdown, :intersection_not_found}, log} =
+                 find_intersection_with_no_point(data)
+
+        assert log =~ "Could not resume chain sync"
+      end
     end
   end
 

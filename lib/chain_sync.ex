@@ -90,9 +90,12 @@ defmodule Xander.ChainSync do
     buffer: MessageBuffer.new(),
     queue: :queue.new(),
     # Points of the last blocks passed to the client, newest first. The
-    # oldest one is the point the first connection synced from, until enough
-    # blocks follow it.
+    # oldest one is the point that syncing started from, until enough blocks
+    # follow it.
     recent_points: RecentPoints.new(),
+    # True after the client got its first block or rollback. Not reset by a
+    # reconnect.
+    event_passed?: false,
     # msgRequestNext sent that the node has not replied to yet.
     in_flight: 0,
     max_in_flight: @default_max_in_flight,
@@ -129,11 +132,24 @@ defmodule Xander.ChainSync do
   The remaining options are the initial state of the client module.
 
   When the connection to the node is lost, the process connects again and
-  resumes from the last block passed to `c:handle_block/2`. When none of the
-  last blocks is on the node's chain, the process stops with
-  `{:shutdown, :intersection_not_found}`. It does not sync again from
-  `:sync_from`, because that would pass blocks to `c:handle_block/2` a second
-  time.
+  resumes from the last block passed to `c:handle_block/2`, or from the point
+  of the last `c:handle_rollback/2` after it. Before the first of these calls,
+  it resumes from the point that it started from.
+
+  The node can reply that none of the points to resume from is on its chain.
+  What the process then does depends on `:sync_from` and on the client:
+
+    * After the first call of `c:handle_block/2` or `c:handle_rollback/2`, the
+      process stops with `{:shutdown, :intersection_not_found}`. It does not
+      sync again from `:sync_from`, because that would pass blocks to
+      `c:handle_block/2` a second time.
+    * With `sync_from: {:points, points}`, the process stops with the same
+      reason, also before the first call and on the first connection. The
+      points are the checkpoint of the client.
+    * In all other cases, the process logs an error, connects again after 5
+      seconds and uses `:sync_from` again, until the node has that point. To
+      sync from the tip, it reads the tip of the node again. The blocks up to
+      that tip are not passed to `c:handle_block/2`.
   """
   def start_link(
         client_module,
@@ -336,7 +352,8 @@ defmodule Xander.ChainSync do
   # The first connection finds the intersection with the sync_from target.
   # After a reconnect, the intersection is found with the points of the last
   # blocks passed to the client, so that syncing resumes from the last of
-  # them.
+  # them. Before the first event, the only recent point is the target of the
+  # first connection. A new target would skip blocks when it is the tip.
   def catching_up(:internal, :find_intersection, %__MODULE__{} = data) do
     resuming? = not RecentPoints.empty?(data.recent_points)
 
@@ -345,14 +362,7 @@ defmodule Xander.ChainSync do
         start_sync(data)
 
       {:error, :intersection_not_found} when resuming? ->
-        Logger.error(
-          "Could not resume chain sync: none of the points to resume from " <>
-            "is on the node's chain. Points: " <>
-            inspect(RecentPoints.intersect_points(data.recent_points))
-        )
-
-        _ = Transport.close(data.transport, data.socket)
-        {:stop, {:shutdown, :intersection_not_found}, %__MODULE__{data | socket: nil}}
+        resume_points_not_found(data)
 
       {:error, reason} ->
         Logger.error("Find intersection failed: #{inspect(reason)}")
@@ -365,6 +375,31 @@ defmodule Xander.ChainSync do
   # The socket is only in active mode in the syncing state. Handle socket
   # messages as syncing does in case one is delivered before the transition.
   def catching_up(:info, message, data), do: syncing(:info, message, data)
+
+  # A client that got no event has no state that depends on the recent points.
+  # Dropping them makes the next connection use sync_from again. The points of
+  # sync_from: {:points, points} are the checkpoint of the client, so they are
+  # not dropped.
+  defp resume_points_not_found(%__MODULE__{} = data) do
+    if data.event_passed? or match?({:points, _}, data.sync_from) do
+      Logger.error(
+        "Could not resume chain sync: none of the points to resume from " <>
+          "is on the node's chain. Points: " <>
+          inspect(RecentPoints.intersect_points(data.recent_points))
+      )
+
+      _ = Transport.close(data.transport, data.socket)
+      {:stop, {:shutdown, :intersection_not_found}, %__MODULE__{data | socket: nil}}
+    else
+      Logger.error(
+        "Could not find the start point of chain sync on the node's chain. " <>
+          "The client got no event yet: connecting again to sync from sync_from. Point: " <>
+          inspect(RecentPoints.newest(data.recent_points))
+      )
+
+      disconnect_and_retry(%__MODULE__{data | recent_points: RecentPoints.new()})
+    end
+  end
 
   defp find_intersection(%__MODULE__{transport: transport, socket: socket} = data) do
     if RecentPoints.empty?(data.recent_points) do
@@ -473,7 +508,7 @@ defmodule Xander.ChainSync do
   end
 
   defp handle_message(%RollForward{header: header}, %__MODULE__{} = data) do
-    data = answered(data)
+    data = data |> answered() |> event_passed()
     recent_points = RecentPoints.push(data.recent_points, {header.slot_number, header.hash})
 
     case data.client_module.handle_block(block_info(header), data.state) do
@@ -505,6 +540,7 @@ defmodule Xander.ChainSync do
   defp rollback(%__MODULE__{} = data, point, rollback_point) do
     Logger.debug("Calling client_module.handle_rollback with #{inspect(point)}")
 
+    data = event_passed(data)
     rollback = %{slot_number: Map.get(point, :slot_number), block_hash: Map.get(point, :hash)}
     recent_points = RecentPoints.rollback(data.recent_points, rollback_point)
 
@@ -519,6 +555,10 @@ defmodule Xander.ChainSync do
 
   defp answered(%__MODULE__{in_flight: in_flight} = data),
     do: %__MODULE__{data | in_flight: in_flight - 1, intersecting?: false}
+
+  # A block or a rollback is passed to the client. This is set before the call
+  # of the callback, because the data is lost when the callback raises.
+  defp event_passed(%__MODULE__{} = data), do: %__MODULE__{data | event_passed?: true}
 
   defp rollback_point(%{slot_number: slot, hash: hash}), do: {slot, hash}
   defp rollback_point(_origin), do: :origin

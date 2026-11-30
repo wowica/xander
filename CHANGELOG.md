@@ -15,7 +15,10 @@ keeps the points of the last blocks (up to k = 2160) and sends them in
 msgFindIntersect. When the newest of them was rolled back while disconnected,
 `handle_rollback/2` is called with the intersection point. When none of them
 is on the node's chain, the process stops with
-`{:shutdown, :intersection_not_found}`.
+`{:shutdown, :intersection_not_found}`. But if `handle_block/2` and
+`handle_rollback/2` were not called yet, and `sync_from` is not
+`{:points, points}`, the process logs an error, connects again after 5 seconds
+and uses `sync_from` again.
 - Blocks passed to `Xander.ChainSync.handle_block/2` include their
 `:slot_number` and `:block_hash` (the hex encoded Blake2b-256 hash of the
 block header). `Xander.ChainSync.Response.Header` has new `:slot_number` and
