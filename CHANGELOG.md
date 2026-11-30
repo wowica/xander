@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Xander.ChainSync` resumes from the last block passed to `handle_block/2`
+after a reconnect, instead of syncing again from the `sync_from` option. It
+keeps the points of the last blocks (up to k = 2160) and sends them in
+msgFindIntersect, with the point the first connection synced from as a last
+fallback. When the newest of them was rolled back while disconnected,
+`handle_rollback/2` is called with the intersection point. When none of them
+is on the node's chain, the process stops with
+`{:shutdown, :intersection_not_found}`.
+- Blocks passed to `Xander.ChainSync.handle_block/2` include their
+`:slot_number` and `:block_hash` (the hex encoded Blake2b-256 hash of the
+block header). `Xander.ChainSync.Response.Header` has new `:slot_number` and
+`:hash` fields.
+- `sync_from: {:points, [{slot, block_hash}, ...]}` option for
+`Xander.ChainSync`, to resume from a checkpoint stored by the client, e.g.
+after a restart of the application.
+- `:max_in_flight` option for `Xander.ChainSync`, the number of msgRequestNext
+pipelined to the node (default 1).
+- `Xander.Messages.find_intersection/1`, which builds a msgFindIntersect with
+several points, and `Xander.ChainSync.Intersection.find_intersection/3`,
+which sends it.
+- `Xander.Blake2b`, a Blake2b-256 implementation about 20 times faster than
+the `blake2` package. It is used for transaction and block hashes.
 - `Xander.ChainSync` decodes the transactions of Conway era blocks. Blocks
 passed to `handle_block/2` now include a `:transactions` key with a list of
 `Xander.ChainSync.Transaction` structs (`nil` for Alonzo and Babbage blocks).
@@ -36,6 +58,13 @@ connections (via `:gen_tcp`) and SSL connections (via `:ssl`).
 
 ### Changed
 
+- `Xander.ChainSync` handles each reply from the node in its own event, with
+the socket in active mode, instead of reading blocks in a loop while catching
+up. `:sys.get_state/1` and other system messages are handled between blocks.
+The `new_blocks` state is renamed to `syncing`, and the `catching_up` state
+now only finds the intersection.
+- The `blake2` package is only a test dependency, used to check
+`Xander.Blake2b`.
 - `Xander.ChainSync` with `sync_from: :conway` now syncs from the start of the
 Conway era on the preprod and preview networks, in addition to mainnet. On
 other networks, `start_link/2` logs an error and returns `:ignore`.
@@ -55,6 +84,9 @@ transport-specific logic.
 
 ### Fixed
 
+- Fix `Xander.ChainSync` crashing with a `FunctionClauseError` on
+`:gen_statem.call/2` while connected or syncing. It now replies
+`{:error, :not_supported}`.
 - Fix `Xander.ChainSync` stalling, and dropping a block, when the node replies
 to msgRequestNext with msgAwaitReply before reaching the tip of the chain.
 Nodes send msgAwaitReply whenever they have no block ready (Dingo does so

@@ -23,6 +23,11 @@ defmodule FollowDaChain do
 
       ## A custom point on the chain: {slot, block_hash}
       # sync_from: {55814394, "bdd4baa2c81d0500a695f836332193ea06c2ce364e585057142220fc0782144c"}
+
+      ## Points of the last blocks handled, newest first, e.g. a checkpoint
+      ## stored from the :slot_number and :block_hash of each block. Syncing
+      ## resumes after the newest of them that is on the chain.
+      # sync_from: {:points, [{55814394, "bdd4baa2c81d0500a695f836332193ea06c2ce364e585057142220fc0782144c"}]}
     ]
 
     opts = Keyword.merge(opts, initial_state)

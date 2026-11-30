@@ -320,6 +320,47 @@ defmodule Xander.ChainSync.ResponseTest do
       assert %Header{era: :conway, block_number: 2_000_000, block_body_size: 1234} = header
     end
 
+    test "decodes the slot and the hash of the block" do
+      for {era_index, header_body} <- [
+            {5, alonzo_header_body(10, 4)},
+            {6, babbage_header_body(10, 4)},
+            {7, babbage_header_body(10, 4)}
+          ] do
+        assert {:ok, %RollForward{header: header}} =
+                 Response.decode(roll_forward(era_index, header_body))
+
+        # The hash of the header: [header_body, body_signature].
+        expected_hash =
+          [header_body, []]
+          |> CBOR.encode()
+          |> Xander.Blake2b.hash256()
+          |> Base.encode16(case: :lower)
+
+        assert %Header{slot_number: 1, hash: ^expected_hash} = header
+      end
+    end
+
+    test "decodes the slot and the hash of a block from the preview network" do
+      # Block 2344119 of the preview network.
+      block_bytes =
+        File.read!(Path.join(__DIR__, "../../fixtures/preview_conway_block_2344119.cbor"))
+
+      header = %CBOR.Tag{
+        tag: @encoded_cbor_data_tag,
+        value: %CBOR.Tag{tag: :bytes, value: block_bytes}
+      }
+
+      tip = [[1, %CBOR.Tag{tag: :bytes, value: :crypto.strong_rand_bytes(32)}], 1]
+
+      assert {:ok, %RollForward{header: header}} = Response.decode(CBOR.encode([2, header, tip]))
+
+      assert %Header{
+               block_number: 2_344_119,
+               slot_number: 55_817_869,
+               hash: "042de2dfc51479af9b5947812c9ed21c0b91bb066defaf8aba67439d303639a3"
+             } = header
+    end
+
     test "decodes the transactions of a conway era block" do
       tx_hash = :crypto.strong_rand_bytes(32)
       address = <<0x60, 0::size(224)>>

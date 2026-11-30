@@ -165,21 +165,38 @@ defmodule Xander.Messages do
 
   # Must be called second on ChainSync
   def find_intersection(slot_no, block_hash) do
-    points =
-      if block_hash == nil do
-        # block_hash nil means sync from genesis.
-        # empty point must be given to find_intersection
-        [[]]
-      else
-        [
-          [slot_no, %CBOR.Tag{tag: :bytes, value: block_hash}]
-        ]
-      end
+    # block_hash nil means sync from genesis.
+    point = if block_hash == nil, do: :origin, else: {slot_no, block_hash}
+    find_intersection([point])
+  end
 
+  @doc """
+  Builds a msgFindIntersect message with several points, newest first.
+
+  Each point is `{slot_number, block_hash_bytes}`, or `:origin` for the
+  start of the chain. The node replies with the newest point it has on its
+  chain.
+
+  ## Examples
+
+      iex> <<_timestamp::32, msg::binary>> = Xander.Messages.find_intersection([{1, <<170>>}, :origin])
+      iex> msg
+      <<0, 5, 0, 8, 130, 4, 130, 130, 1, 65, 170, 128>>
+
+  """
+  @spec find_intersection([{non_neg_integer(), binary()} | :origin]) :: binary()
+  def find_intersection(points) when is_list(points) do
+    points = Enum.map(points, &encode_point/1)
     bitstring_payload = CBOR.encode([@msg_find_intersection, points])
 
     header(@mini_protocols.chain_sync, bitstring_payload) <> bitstring_payload
   end
+
+  # The empty point is the start of the chain.
+  defp encode_point(:origin), do: []
+
+  defp encode_point({slot_no, block_hash}) when is_binary(block_hash),
+    do: [slot_no, %CBOR.Tag{tag: :bytes, value: block_hash}]
 
   defp build_query(query), do: [@message_query, query]
 

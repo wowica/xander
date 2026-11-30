@@ -3,6 +3,8 @@ defmodule Xander.ChainSync.IntersectionTest do
 
   import ExUnit.CaptureLog
 
+  require Logger
+
   alias Xander.ChainSync.Intersection
   alias Xander.ChainSync.Ledger
   alias Xander.ChainSync.Ledger.IntersectionTarget
@@ -26,6 +28,19 @@ defmodule Xander.ChainSync.IntersectionTest do
     end
 
     def recv(_socket, _length, _timeout), do: {:error, :unexpected_recv}
+  end
+
+  defmodule FoundClient do
+    def send(_socket, data) do
+      Kernel.send(self(), {:sent, data})
+      :ok
+    end
+
+    def recv(_socket, _length, _timeout), do: {:ok, Process.get(:response)}
+  end
+
+  defmodule ClosedClient do
+    def send(_socket, _data), do: {:error, :closed}
   end
 
   defp test_transport do
@@ -383,6 +398,62 @@ defmodule Xander.ChainSync.IntersectionTest do
 
       # The response point should be what was in the response, not what was requested
       assert intersect.point.slot_number == response_slot
+    end
+  end
+
+  describe "find_intersection/3" do
+    test "sends all the points and returns the one the node found" do
+      newest = {200, :crypto.strong_rand_bytes(32)}
+      {slot, bytes} = older = {100, :crypto.strong_rand_bytes(32)}
+      response = build_intersect_found_response(slot, bytes, 150_000_000, <<0::256>>)
+      transport = %Transport{test_transport() | client: FoundClient}
+      Process.put(:response, response)
+
+      assert {:ok, intersect} =
+               Intersection.find_intersection(transport, make_ref(), [newest, older, :origin])
+
+      assert intersect.point.slot_number == slot
+      assert_received {:sent, <<_header::binary-size(8), payload::binary>>}
+
+      assert {:ok, [4, [[200, %CBOR.Tag{value: newest_bytes}], [100, _], []]], ""} =
+               CBOR.decode(payload)
+
+      assert newest_bytes == elem(newest, 1)
+    end
+
+    test "does not log syncing from origin when another point was found" do
+      {slot, bytes} = point = {100, :crypto.strong_rand_bytes(32)}
+      Process.put(:response, build_intersect_found_response(slot, bytes, 150_000_000, <<0::256>>))
+      transport = %Transport{test_transport() | client: FoundClient}
+      # The test helper only logs errors.
+      Logger.put_module_level(Intersection, :debug)
+      on_exit(fn -> Logger.delete_module_level(Intersection) end)
+
+      log =
+        capture_log([level: :debug], fn ->
+          assert {:ok, _} =
+                   Intersection.find_intersection(transport, make_ref(), [point, :origin])
+        end)
+
+      assert log =~ "Syncing from slot: 100"
+      refute log =~ "Syncing from origin"
+    end
+
+    test "returns an error when the node has none of the points" do
+      tip = [[150_000_000, %CBOR.Tag{tag: :bytes, value: <<0::256>>}], 200]
+      payload = CBOR.encode([6, tip])
+      Process.put(:response, <<0::32, 0, 5, byte_size(payload)::16, payload::binary>>)
+      transport = %Transport{test_transport() | client: FoundClient}
+
+      assert {:error, :intersection_not_found} =
+               Intersection.find_intersection(transport, make_ref(), [{1, <<1::256>>}])
+    end
+
+    test "returns an error when the message can't be sent" do
+      transport = %Transport{test_transport() | client: ClosedClient}
+
+      assert {:error, :closed} =
+               Intersection.find_intersection(transport, make_ref(), [{1, <<1::256>>}])
     end
   end
 end

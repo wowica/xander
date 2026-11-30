@@ -27,8 +27,9 @@ defmodule Xander.ChainSync.Intersection do
 
   def find_target(_transport, _socket, :origin, _network), do: {:ok, Ledger.genesis_target()}
 
-  def find_target(_transport, _socket, {slot_number, block_hash}, _network),
-    do: {:ok, Ledger.custom_point_target(slot_number, block_hash)}
+  def find_target(_transport, _socket, {slot_number, block_hash}, _network)
+      when is_integer(slot_number) and is_binary(block_hash),
+      do: {:ok, Ledger.custom_point_target(slot_number, block_hash)}
 
   # Any other value syncs from the node's current tip, which is read from the
   # msgRollBackward reply to an initial msgRequestNext.
@@ -45,29 +46,43 @@ defmodule Xander.ChainSync.Intersection do
   end
 
   def find_intersection(transport, socket, tslot, tbytes) do
-    message = Messages.find_intersection(tslot, tbytes)
-    :ok = Transport.send(transport, socket, message)
+    point = if tbytes == nil, do: :origin, else: {tslot, tbytes}
+    find_intersection(transport, socket, [point])
+  end
 
+  @doc """
+  Sends msgFindIntersect with the given points, newest first, and returns
+  the node's msgIntersectFound reply.
+
+  Each point is `{slot_number, block_hash_bytes}`, or `:origin` for the
+  start of the chain. The node replies with the newest of the points that
+  is on its chain, and `{:error, :intersection_not_found}` is returned when
+  none of them is.
+  """
+  def find_intersection(transport, socket, points) when is_list(points) do
+    with :ok <- Transport.send(transport, socket, Messages.find_intersection(points)),
+         {:ok, intersection_response} <- recv_intersection(transport, socket) do
+      Logger.debug("Find intersection response successful")
+
+      case Response.parse_response(intersection_response) do
+        {:ok, %IntersectFound{point: %{slot_number: slot, hash: hash}} = intersect} ->
+          Logger.debug("Syncing from slot: #{slot}, block hash: #{hash}")
+          {:ok, intersect}
+
+        {:ok, %IntersectFound{} = intersect} ->
+          Logger.debug("Syncing from origin")
+          {:ok, intersect}
+
+        _error ->
+          {:error, :intersection_not_found}
+      end
+    end
+  end
+
+  defp recv_intersection(transport, socket) do
     case Transport.recv(transport, socket, 0, @recv_timeout) do
-      {:ok, intersection_response} ->
-        Logger.debug("Find intersection response successful")
-
-        case Response.parse_response(intersection_response) do
-          {:ok,
-           %IntersectFound{
-             point: %{slot_number: ^tslot, bytes: ^tbytes, hash: hash}
-           } = intersect} ->
-            Logger.debug("Syncing from slot: #{tslot}, block hash: #{hash}")
-
-            {:ok, intersect}
-
-          {:ok, %IntersectFound{} = intersect} ->
-            Logger.debug("Syncing from origin")
-            {:ok, intersect}
-
-          {:error, _error} ->
-            {:error, :intersection_not_found}
-        end
+      {:ok, response} ->
+        {:ok, response}
 
       {:error, reason} ->
         Logger.error("Find intersection response failed: #{inspect(reason)}")

@@ -126,6 +126,26 @@ defmodule Xander.ChainSync.Transaction do
     end
   end
 
+  @doc """
+  Returns the original CBOR bytes of the header of a block
+  (`[header_body, body_signature]`).
+
+  Expects the CBOR bytes of a block wrapped by the hard fork combinator as
+  `[era_index, block]`, like `decode_block/1`. The block hash is the
+  Blake2b-256 hash of these bytes.
+  """
+  @spec raw_header(binary()) :: {:ok, binary()} | {:error, :invalid_block}
+  def raw_header(block_bytes) when is_binary(block_bytes) do
+    with {:ok, @hfc_wrapper_size, rest} <- array_header(block_bytes),
+         {:ok, _era_index, rest} <- CBOR.decode(rest),
+         {:ok, size, rest} when size != 0 <- array_header(rest),
+         {:ok, _header, raw_header, _rest} <- raw_item(rest) do
+      {:ok, raw_header}
+    else
+      _ -> {:error, :invalid_block}
+    end
+  end
+
   # Walks the block bytes to keep the original bytes of each transaction
   # body. Re-encoding a decoded body could give different bytes (for example
   # with indefinite length arrays) and so a different hash.
