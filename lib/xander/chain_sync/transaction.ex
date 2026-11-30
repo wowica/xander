@@ -292,8 +292,7 @@ defmodule Xander.ChainSync.Transaction do
     end
   end
 
-  # Blake2b-256 is not supported by the built-in :crypto module.
-  defp hash(raw_body), do: raw_body |> Blake2.hash2b(32) |> Base.encode16(case: :lower)
+  defp hash(raw_body), do: raw_body |> Xander.Blake2b.hash256() |> Base.encode16(case: :lower)
 
   # Returns each item of a CBOR array along with its original bytes.
   defp raw_array_items(bytes) do

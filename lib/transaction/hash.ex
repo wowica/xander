@@ -28,9 +28,7 @@ defmodule Xander.Transaction.Hash do
 
       tx_body
       |> CBOR.encode()
-      # Blake2b-256 is currently not supported by the built-in :crypto module
-      # so we must use the :blake2 dependency.
-      |> Blake2.hash2b(32)
+      |> Xander.Blake2b.hash256()
       |> Base.encode16(case: :lower)
     rescue
       error ->

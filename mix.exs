@@ -29,7 +29,7 @@ defmodule Xander.MixProject do
 
   defp deps do
     [
-      {:blake2, "~> 1.0"},
+      {:blake2, "~> 1.0", only: :test},
       {:cbor, "~> 1.0"},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.29", only: :dev, runtime: false}
