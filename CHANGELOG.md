@@ -75,8 +75,7 @@ up. One read from the socket can hold several replies, for example when
 of them, so `:sys.get_state/1` and other system messages are handled between
 blocks. The `new_blocks` state is renamed to `syncing`, and the `catching_up`
 state now only finds the intersection.
-- The `blake2` package is only a test dependency, used to check
-`Xander.Blake2b`.
+- The `blake2` package is no longer a dependency. `Xander.Blake2b` replaces it.
 - `Xander.ChainSync` with `sync_from: :conway` now syncs from the start of the
 Conway era on the preprod and preview networks, in addition to mainnet. On
 other networks, `start_link/2` logs an error and returns `:ignore`.

@@ -356,7 +356,7 @@ defmodule Xander.ChainSync.ResponseTest do
         assert {:ok, %RollForward{header: header}} = Response.decode(roll_forward_of(block))
         assert %Header{era: ^era, block_number: 10, slot_number: 20, block_body_size: 4} = header
 
-        expected_hash = raw_header |> Blake2.hash2b(32) |> Base.encode16(case: :lower)
+        expected_hash = raw_header |> Xander.Blake2b.hash256() |> Base.encode16(case: :lower)
         assert header.hash == expected_hash, "#{era}: #{name}"
       end
     end

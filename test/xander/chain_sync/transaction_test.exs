@@ -27,7 +27,7 @@ defmodule Xander.ChainSync.TransactionTest do
     CBOR.encode([@conway_era_index, [@header, bodies, [], %{}, invalid_indexes]])
   end
 
-  defp blake2b_256(bytes), do: bytes |> Blake2.hash2b(32) |> Base.encode16(case: :lower)
+  defp blake2b_256(bytes), do: bytes |> Xander.Blake2b.hash256() |> Base.encode16(case: :lower)
 
   describe "decode_block/1" do
     test "returns no transactions for an empty block" do
