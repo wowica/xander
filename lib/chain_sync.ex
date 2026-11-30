@@ -47,15 +47,23 @@ defmodule Xander.ChainSync do
 
   Receives as argument a point and the state of the handler. The point is a
   map with the keys `:slot_number` and `:block_hash` (both `nil` for a
-  rollback to the start of the chain). The blocks after this point that were
-  passed to `c:handle_block/2` are no longer on the chain, so the handler
-  should undo what it did for them. The blocks of the new chain after this
-  point are then passed to `c:handle_block/2`.
+  rollback to the start of the chain). The handler must undo what it did for
+  all the blocks after this point that were passed to `c:handle_block/2`. The
+  blocks of the node's chain after this point are then passed to
+  `c:handle_block/2`.
 
-  Rollbacks also happen after a reconnect: syncing resumes from the last
-  block passed to `c:handle_block/2`, and when that block was rolled back
-  while disconnected, this callback is invoked with the newest point both
-  chains have in common.
+  Rollbacks also happen after a reconnect. Syncing resumes from the last
+  block passed to `c:handle_block/2`. When the node's chain does not have
+  that block (for example, because it was rolled back while disconnected),
+  this callback is invoked with a point that both chains have. This point
+  can be older than the newest point that both chains have, because only
+  some of the points are sent to the node. The blocks of the node's chain
+  after this point are then passed to `c:handle_block/2`, also those that
+  were passed to it before and are still on the chain.
+
+  The default implementation does nothing. A client that does not implement
+  this callback keeps what it did for blocks that are no longer on the
+  chain, and can receive the same block more than one time.
 
   Returning `{:ok, :next_block, new_state}` will request the next block once
   it's made available. This is the only valid return value.

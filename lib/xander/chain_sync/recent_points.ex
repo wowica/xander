@@ -8,17 +8,26 @@ defmodule Xander.ChainSync.RecentPoints do
   newest point is the one the client's state is at: the last block passed to
   `c:Xander.ChainSync.handle_block/2`, or the point of the last rollback.
 
-  Rollbacks on Cardano are at most k = 2160 blocks deep, so only the points
-  of the last 2160 blocks (and the newest one) are kept.
+  Rollbacks on Cardano are at most k = 2160 blocks deep, so only the newest
+  2161 points are used. Older points are not removed immediately: up to 4322
+  points are kept.
   """
 
   # The newest point and the k = 2160 points before it.
   @max_size 2161
 
-  # Points sent in msgFindIntersect: the last 10 blocks, then exponentially
-  # spaced ones back to the oldest point kept, like the points to intersect
-  # chosen by ouroboros-network.
-  @intersect_offsets Enum.to_list(0..9) ++ Enum.map(4..11, &Bitwise.bsl(1, &1))
+  # The offsets, from the newest point, of the points sent in
+  # msgFindIntersect: 0 to 19, then 10 offsets for each doubling (20, 22 .. 38,
+  # 40, 44 .. 76, 80, 88 ..). intersect_points/1 adds the last one: 2160, or
+  # the oldest point if there are fewer points.
+  #
+  # From 20 on, each offset is at most 10% larger than the one before it, so
+  # the rollback is at most 10% deeper than necessary, counted in points.
+  # These are at most 88 points, so msgFindIntersect has less than 4,000
+  # bytes. It must fit in one multiplexer segment (65,535 bytes), because
+  # Xander.Messages does not split messages.
+  @intersect_offsets Enum.to_list(0..9) ++
+                       for(doubling <- 0..7, n <- 10..19, do: Bitwise.bsl(n, doubling))
 
   defstruct points: [], size: 0
 
@@ -70,8 +79,13 @@ defmodule Xander.ChainSync.RecentPoints do
   @doc """
   Returns the points to send in msgFindIntersect, newest first.
 
-  These are the last 10 points, then exponentially spaced ones back to the
-  oldest point kept.
+  These are the newest 20 points, then 10 points for each doubling of the
+  offset from the newest point, back to offset 2160, or to the oldest point
+  if there are fewer points.
+
+  The newest point that is also on the node's chain is not always one of
+  them. In that case, the node finds the next older one that is sent. Its
+  offset is at most 10% larger.
   """
   @spec intersect_points(t()) :: [point()]
   def intersect_points(%__MODULE__{points: points, size: size}) do
