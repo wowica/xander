@@ -12,8 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Xander.ChainSync` resumes from the last block passed to `handle_block/2`
 after a reconnect, instead of syncing again from the `sync_from` option. It
 keeps the points of the last blocks (up to k = 2160) and sends them in
-msgFindIntersect, with the point the first connection synced from as a last
-fallback. When the newest of them was rolled back while disconnected,
+msgFindIntersect. When the newest of them was rolled back while disconnected,
 `handle_rollback/2` is called with the intersection point. When none of them
 is on the node's chain, the process stops with
 `{:shutdown, :intersection_not_found}`.

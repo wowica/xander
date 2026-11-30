@@ -816,7 +816,6 @@ defmodule Xander.ChainSyncTest do
       assert find_intersect_points(find_intersect) == [target]
       assert request == next_request()
       assert data.in_flight == 1
-      assert data.start_point == target
       assert RecentPoints.newest(data.recent_points) == target
       assert_received {:setopts, [active: :once]}
     end
@@ -909,6 +908,31 @@ defmodule Xander.ChainSyncTest do
 
       assert log =~ "Could not resume chain sync"
       assert_received {:closed, ^socket}
+    end
+
+    # The client would get all the blocks since the start a second time.
+    test "does not fall back to the start point when all the recent points are newer" do
+      data = first_connection()
+      %ChainSync{} = data = deliver(data, [build_roll_backward_to(block_point(0))])
+      recent = Enum.reduce(1..2_161, data.recent_points, &RecentPoints.push(&2, block_point(&1)))
+      flush_mailbox()
+
+      Process.put(:queued_recv, build_intersect_not_found_response())
+
+      log =
+        capture_log(fn ->
+          data = %ChainSync{data | recent_points: recent}
+
+          assert {:stop, {:shutdown, :intersection_not_found}, %ChainSync{}} =
+                   ChainSync.catching_up(:internal, :find_intersection, data)
+        end)
+
+      assert log =~ "Could not resume chain sync"
+      assert [find_intersect] = sent_requests()
+      points = find_intersect_points(find_intersect)
+      assert hd(points) == block_point(2_161)
+      refute block_point(0) in points
+      refute_received {:rollback_received, _}
     end
 
     test "resumes when the node's reply is split across socket reads" do

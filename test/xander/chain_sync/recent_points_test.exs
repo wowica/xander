@@ -47,7 +47,7 @@ defmodule Xander.ChainSync.RecentPointsTest do
     end
   end
 
-  describe "intersect_points/2" do
+  describe "intersect_points/1" do
     test "returns all points when there are few" do
       assert RecentPoints.intersect_points(points_up_to(4)) == Enum.map(4..0//-1, &point/1)
     end
@@ -59,12 +59,11 @@ defmodule Xander.ChainSync.RecentPointsTest do
       assert offsets == Enum.to_list(0..9) ++ [16, 32, 64, 128, 256, 512, 1000]
     end
 
-    test "adds the fallback point last when it is not included" do
-      fallback = {1, String.duplicate("e", 64)}
-      assert List.last(RecentPoints.intersect_points(points_up_to(3), fallback)) == fallback
-
-      assert RecentPoints.intersect_points(points_up_to(3), point(0)) ==
-               Enum.map(3..0//-1, &point/1)
+    # A rollback is at most k = 2160 blocks deep, so the point that syncing
+    # started from is only needed for the first k blocks.
+    test "includes the first point until it is more than k = 2160 blocks back" do
+      assert point(0) in RecentPoints.intersect_points(points_up_to(2160))
+      refute point(0) in RecentPoints.intersect_points(points_up_to(2161))
     end
 
     test "returns no point when empty" do

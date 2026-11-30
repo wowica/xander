@@ -87,13 +87,11 @@ defmodule Xander.ChainSync do
     :transport,
     :socket,
     :network,
-    # The point the first connection synced from. It is sent last when
-    # resuming, so that syncing falls back to it (with a rollback to it)
-    # when none of the recent points is on the node's chain.
-    :start_point,
     buffer: MessageBuffer.new(),
     queue: :queue.new(),
-    # Points of the last blocks passed to the client, newest first.
+    # Points of the last blocks passed to the client, newest first. The
+    # oldest one is the point the first connection synced from, until enough
+    # blocks follow it.
     recent_points: RecentPoints.new(),
     # msgRequestNext sent that the node has not replied to yet.
     in_flight: 0,
@@ -131,7 +129,11 @@ defmodule Xander.ChainSync do
   The remaining options are the initial state of the client module.
 
   When the connection to the node is lost, the process connects again and
-  resumes from the last block passed to `c:handle_block/2`.
+  resumes from the last block passed to `c:handle_block/2`. When none of the
+  last blocks is on the node's chain, the process stops with
+  `{:shutdown, :intersection_not_found}`. It does not sync again from
+  `:sync_from`, because that would pass blocks to `c:handle_block/2` a second
+  time.
   """
   def start_link(
         client_module,
@@ -343,7 +345,7 @@ defmodule Xander.ChainSync do
         Logger.error(
           "Could not resume chain sync: none of the points to resume from " <>
             "is on the node's chain. Points: " <>
-            inspect(RecentPoints.intersect_points(data.recent_points, data.start_point))
+            inspect(RecentPoints.intersect_points(data.recent_points))
         )
 
         _ = Transport.close(data.transport, data.socket)
@@ -368,10 +370,10 @@ defmodule Xander.ChainSync do
            point = target_point(target),
            {:ok, _intersect} <-
              Intersection.find_intersection(transport, socket, [wire_point(point)]) do
-        {:ok, %__MODULE__{data | recent_points: RecentPoints.new([point]), start_point: point}}
+        {:ok, %__MODULE__{data | recent_points: RecentPoints.new([point])}}
       end
     else
-      points = RecentPoints.intersect_points(data.recent_points, data.start_point)
+      points = RecentPoints.intersect_points(data.recent_points)
 
       Logger.debug("Resuming chain sync from #{inspect(RecentPoints.newest(data.recent_points))}")
 

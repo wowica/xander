@@ -71,11 +71,10 @@ defmodule Xander.ChainSync.RecentPoints do
   Returns the points to send in msgFindIntersect, newest first.
 
   These are the last 10 points, then exponentially spaced ones back to the
-  oldest point kept. The `fallback` point, if given and not already
-  included, is added last.
+  oldest point kept.
   """
-  @spec intersect_points(t(), point() | nil) :: [point()]
-  def intersect_points(%__MODULE__{points: points, size: size}, fallback \\ nil) do
+  @spec intersect_points(t()) :: [point()]
+  def intersect_points(%__MODULE__{points: points, size: size}) do
     size = min(size, @max_size)
 
     offsets =
@@ -84,12 +83,9 @@ defmodule Xander.ChainSync.RecentPoints do
       |> Kernel.++([size - 1])
       |> MapSet.new()
 
-    selected =
-      for {point, offset} <- points |> Enum.take(size) |> Enum.with_index(),
-          offset in offsets,
-          do: point
-
-    if fallback == nil or fallback in selected, do: selected, else: selected ++ [fallback]
+    for {point, offset} <- points |> Enum.take(size) |> Enum.with_index(),
+        offset in offsets,
+        do: point
   end
 
   # Only trims once the list holds twice the points to keep, so that adding
