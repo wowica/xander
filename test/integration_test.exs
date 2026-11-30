@@ -124,6 +124,27 @@ defmodule Xander.Integration.TransactionTest do
     end
   end
 
+  # Polls a ChainSync process every 500ms until its client has the given number
+  # of blocks, for up to 30s.
+  defp wait_for_blocks(pid, count, attempts \\ 60)
+
+  defp wait_for_blocks(pid, count, 0) do
+    flunk("ChainSync did not receive #{count} blocks: #{inspect(:sys.get_state(pid))}")
+  end
+
+  defp wait_for_blocks(pid, count, attempts) do
+    # The state of a gen_statem is a {state_name, data} tuple.
+    {_state_name, %Xander.ChainSync{state: state}} = :sys.get_state(pid)
+    blocks = Keyword.get(state, :blocks, [])
+
+    if length(blocks) >= count do
+      blocks
+    else
+      Process.sleep(500)
+      wait_for_blocks(pid, count, attempts - 1)
+    end
+  end
+
   setup do
     # Print cardano-cli version at the start of setup
     {version_output, _} = System.cmd("cardano-cli", ["--version"])
@@ -359,30 +380,18 @@ defmodule Xander.Integration.TransactionTest do
         type: :socket
       )
 
-    # check the genserver state every 500ms until we get 3 blocks
-    Enum.reduce_while(1..60, nil, fn _i, _acc ->
-      Process.sleep(500)
-      state = :sys.get_state(pid)
+    # The client closes the connection after 3 blocks.
+    blocks = wait_for_blocks(pid, 3)
+    assert length(blocks) == 3
 
-      case state do
-        %Xander.ChainSync{state: [blocks: blocks]} when length(blocks) >= 3 ->
-          assert length(blocks) == 3
+    # Blocks should be contiguous, newest first.
+    newest = hd(blocks).block_number
+    assert Enum.map(blocks, & &1.block_number) == [newest, newest - 1, newest - 2]
 
-          # Blocks should be contiguous
-          blocks
-          |> Enum.with_index()
-          |> Enum.all?(fn {block, index} ->
-            is_integer(block.block_number) and
-              block.block_number == Enum.at(blocks, 0).block_number - index
-          end)
-          |> assert()
-
-          {:halt, :ok}
-
-        _ ->
-          {:cont, nil}
-      end
-    end)
+    for block <- blocks do
+      assert is_integer(block.slot_number)
+      assert block.block_hash =~ ~r/\A[0-9a-f]{64}\z/
+    end
   end
 
   @tag :integration
