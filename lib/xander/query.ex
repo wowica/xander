@@ -129,22 +129,16 @@ defmodule Xander.Query do
         :establish,
         %__MODULE__{transport: transport, socket: socket, network: network} = data
       ) do
-    :ok =
-      Transport.send(
-        transport,
-        socket,
-        Handshake.Proposal.version_message(@active_n2c_versions, network)
-      )
+    version_message = Handshake.Proposal.version_message(@active_n2c_versions, network)
 
-    case Transport.recv(transport, socket, 0, _timeout = 5_000) do
-      {:ok, full_response} ->
-        {:ok, _handshake_response} = Handshake.Response.validate(full_response)
-
+    case Handshake.propose(transport, socket, version_message, _timeout = 5_000) do
+      {:ok, _handshake_response} ->
         # Transitions to idle state
         {:next_state, :established_no_agency, data}
 
-      {:error, reason} ->
+      {failure, reason} when failure in [:refused, :error] ->
         Logger.error("Error establishing connection #{inspect(reason)}")
+        _ = Transport.close(transport, socket)
         actions = [{:state_timeout, 5_000, :retry_connect}]
         {:next_state, :disconnected, data, actions}
     end

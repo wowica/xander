@@ -68,6 +68,8 @@ connections (via `:gen_tcp`) and SSL connections (via `:ssl`).
 
 ### Changed
 
+- `Xander.Handshake.Response.validate/1` returns byte strings in the version
+table of a msgQueryReply as `%Xander.CBOR.Tag{}` instead of `%CBOR.Tag{}`.
 - `Xander.ChainSync` handles each reply from the node in its own event, with
 the socket in active mode, instead of reading blocks in a loop while catching
 up. One read from the socket can hold several replies, for example when
@@ -122,6 +124,12 @@ Other fixes to how messages from the node are read:
   disconnected.
   - A message that can't be decoded stops the process with
   `{:invalid_message, reason}`, instead of crashing or waiting for more data.
+- Fix `Xander.ChainSync`, `Xander.Query` and `Xander.Transaction` crashing on some
+replies to the handshake: a msgQueryReply, invalid CBOR, a trailing byte, and a
+refusal in `Xander.Query`. `Xander.Query` and `Xander.Transaction` now close the
+socket and connect again after 5 seconds. A reply that is split across reads is now
+read until it is complete.
+
 - Fix the recent points of `Xander.ChainSync` after a rollback to a point that has
 the same slot as a point of another fork.
 

@@ -85,8 +85,8 @@ defmodule Xander.ChainSync do
   alias Xander.Transport
 
   # Investigate possibly extracting Handshake into a separate state machine.
+  alias Xander.Handshake
   alias Xander.Handshake.Proposal
-  alias Xander.Handshake.Response, as: HSResponse
   alias Xander.Messages
 
   require Logger
@@ -352,13 +352,13 @@ defmodule Xander.ChainSync do
 
     version_message = Proposal.version_message(@active_n2c_versions, network)
 
-    case propose_handshake(transport, socket, version_message) do
+    case Handshake.propose(transport, socket, version_message, @recv_timeout) do
       {:ok, _handshake_response} ->
         Logger.debug("Handshake successful")
         actions = [{:next_event, :internal, :find_intersection}]
         {:next_state, :catching_up, data, actions}
 
-      {:error, reason} ->
+      {failure, reason} when failure in [:refused, :error] ->
         Logger.error("Error establishing handshake: #{inspect(reason)}")
         disconnect_and_retry(data)
     end
@@ -368,20 +368,6 @@ defmodule Xander.ChainSync do
 
   # A message that the process sent to itself on a previous connection.
   def connected(:info, {:next_message, _socket}, _data), do: :keep_state_and_data
-
-  defp propose_handshake(transport, socket, version_message) do
-    with :ok <- Transport.send(transport, socket, version_message),
-         {:ok, full_response} <- Transport.recv(transport, socket, 0, @recv_timeout),
-         {:ok, handshake_response} <- HSResponse.validate(full_response) do
-      {:ok, handshake_response}
-    else
-      {:refused, response} ->
-        {:error, response}
-
-      {:error, reason} ->
-        {:error, reason}
-    end
-  end
 
   # The catching_up state finds the intersection with the node's chain,
   # reading the node's replies synchronously, then starts requesting blocks

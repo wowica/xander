@@ -784,6 +784,64 @@ defmodule Xander.ChainSyncTest do
     end
   end
 
+  describe "connected/3 and the replies to the handshake" do
+    defp handshake(bytes, chunk_size \\ nil) do
+      Process.put(:queued_recv, bytes)
+      Process.put(:recv_chunk_size, chunk_size)
+      recent_points = RecentPoints.new([block_point(3), block_point(2)])
+
+      data = %ChainSync{
+        queued_data()
+        | network: :mainnet,
+          in_flight: 0,
+          recent_points: recent_points
+      }
+
+      {result, log} = with_log(fn -> ChainSync.connected(:internal, :establish, data) end)
+      {result, log, recent_points}
+    end
+
+    test "accepts a reply in one read, or split across reads and segments" do
+      reply = build_handshake_accept_response()
+
+      for bytes <- [reply, split_into_segments(reply, 3)], size <- [nil, 1, 7, 9] do
+        assert {{:next_state, :catching_up, %ChainSync{}, actions}, _log, _points} =
+                 handshake(bytes, size)
+
+        assert actions == [{:next_event, :internal, :find_intersection}]
+      end
+    end
+
+    test "connects again, and keeps the recent points, after each other reply" do
+      payloads = [
+        # Accept, with a byte that follows it, and with a version that is too old.
+        CBOR.encode([1, 32784, [1, false]]) <> <<0>>,
+        CBOR.encode([1, 32780, [1, false]]),
+        # msgRefuse.
+        CBOR.encode([2, [0, [32784]]]),
+        CBOR.encode([2, [2, 32784, "refused"]]),
+        CBOR.encode([2, 5]),
+        # msgQueryReply.
+        CBOR.encode([3, %{32784 => [2, false]}]),
+        CBOR.encode([99]),
+        # Invalid CBOR, text, and a part of a message.
+        <<0xFF>>,
+        <<0x1C>>,
+        "HTTP/1.1 400 Bad Request",
+        <<0x83, 0x01>>
+      ]
+
+      for payload <- payloads do
+        {result, log, points} = handshake(wrap_in_multiplexer(payload, 0))
+
+        assert {:next_state, :disconnected, %ChainSync{socket: nil, recent_points: ^points},
+                [{:state_timeout, 5_000, :retry_connect}]} = result
+
+        assert log =~ "Error establishing handshake"
+      end
+    end
+  end
+
   describe "catching_up/3 :find_intersection" do
     test "closes the socket and schedules a retry when the intersection is not found" do
       socket = {:test_response, build_intersect_not_found_response()}
