@@ -18,11 +18,15 @@ called with the intersection point, which can be older than the newest point
 that both chains have. The blocks of the node's chain after it are then passed
 to `handle_block/2`, also those that were passed before and are still on the
 chain, so a client must implement `handle_rollback/2`. When none of them
-is on the node's chain, the process stops with
+is on the node's chain, the process connects again every 5 seconds and keeps the
+points, because a node that is behind for a short time gives the same reply.
+After 60 of these replies in a row (about 5 minutes), it stops with
 `{:shutdown, :intersection_not_found}`. But if `handle_block/2` and
 `handle_rollback/2` were not called yet, and `sync_from` is not
 `{:points, points}`, the process logs an error, connects again after 5 seconds
-and uses `sync_from` again.
+and uses `sync_from` again. With `{:points, points}`, it stops at the first of
+these replies if the node never found one of the points, because the points or
+the network can be wrong.
 - Blocks passed to `Xander.ChainSync.handle_block/2` include their
 `:slot_number` and `:block_hash` (the hex encoded Blake2b-256 hash of the
 block header). `Xander.ChainSync.Response.Header` has new `:slot_number` and
@@ -152,6 +156,10 @@ is, when the node has no blocks.
 syncs from the tip and the reply to the first msgRequestNext is a msgAwaitReply
 or is split across reads. It now gets the tip from the msgIntersectNotFound reply
 to a msgFindIntersect with a point that does not exist.
+
+- Fix `Xander.ChainSync` not calling `handle_rollback/2` when the intersection is
+older than the last block and the node sends no msgRollBackward to it. It is now
+called as soon as the intersection is found.
 
 - Fix `Xander.ChainSync`, `Xander.Query` and `Xander.Transaction` crashing on some
 replies to the handshake: a msgQueryReply, invalid CBOR, a trailing byte, and a

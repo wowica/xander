@@ -11,6 +11,12 @@ defmodule Xander.ChainSync do
   # at the tip it is normal that the node sends nothing until the next block.
   @partial_message_timeout 30_000
 
+  # The number of msgIntersectNotFound replies in a row, to the points to resume
+  # from, after which the process stops. It connects again after each of the
+  # others, so this takes about 5 minutes. The time in which the node can't be
+  # reached does not count, because it says nothing about the points.
+  @max_not_found_replies 60
+
   # Number of msgRequestNext sent to the node without waiting for their
   # replies. Pipelining the requests can hide the network round trip to a
   # remote node while catching up, but it made syncing from a local Dingo
@@ -84,6 +90,7 @@ defmodule Xander.ChainSync do
   alias Xander.ChainSync.RecentPoints
   alias Xander.ChainSync.Response
   alias Xander.ChainSync.Response.AwaitReply
+  alias Xander.ChainSync.Response.IntersectFound
   alias Xander.ChainSync.Response.RollBackward
   alias Xander.ChainSync.Response.RollForward
   alias Xander.MessageBuffer
@@ -111,6 +118,9 @@ defmodule Xander.ChainSync do
     # True after the client got its first block or rollback. Not reset by a
     # reconnect.
     event_passed?: false,
+    # True after the node found one of the points sent to it. Not reset by a
+    # reconnect.
+    intersection_found?: false,
     # msgRequestNext sent that the node has not replied to yet.
     in_flight: 0,
     max_in_flight: @default_max_in_flight,
@@ -120,6 +130,8 @@ defmodule Xander.ChainSync do
     # True until the first reply after the intersection is handled. That
     # reply rolls back to the intersection point.
     intersecting?: false,
+    # The msgIntersectNotFound replies in a row to the points to resume from.
+    not_found_replies: 0,
     # Identifies the current timeout for the rest of a message, if there is one.
     # A timeout with a different reference is of an earlier message.
     partial_message_ref: nil,
@@ -173,12 +185,17 @@ defmodule Xander.ChainSync do
   What the process then does depends on `:sync_from` and on the client:
 
     * After the first call of `c:handle_block/2` or `c:handle_rollback/2`, the
-      process stops with `{:shutdown, :intersection_not_found}`. It does not
-      sync again from `:sync_from`, because that would pass blocks to
-      `c:handle_block/2` a second time.
-    * With `sync_from: {:points, points}`, the process stops with the same
-      reason, also before the first call and on the first connection. The
-      points are the checkpoint of the client.
+      process logs a warning, connects again after 5 seconds and sends the same
+      points, because a node that is behind for a short time gives the same
+      reply. After #{@max_not_found_replies} of these replies in a row (about 5 minutes), the process
+      stops with `{:shutdown, :intersection_not_found}`. It does not sync again
+      from `:sync_from`, because that would pass blocks to `c:handle_block/2` a
+      second time.
+    * With `sync_from: {:points, points}`, the process does the same after the
+      node found one of the points, also before the first call. Until then, it
+      stops with `{:shutdown, :intersection_not_found}` at the first of these
+      replies, because the points or the network can be wrong. The points are
+      the checkpoint of the client, so it does not sync from another point.
     * In all other cases, the process logs an error, connects again after 5
       seconds and uses `:sync_from` again, until the node has that point. To
       sync from the tip, it reads the tip of the node again. The blocks up to
@@ -419,8 +436,10 @@ defmodule Xander.ChainSync do
     resuming? = not RecentPoints.empty?(data.recent_points)
 
     case find_intersection(data) do
-      {:ok, data} ->
-        start_sync(data)
+      {:ok, %IntersectFound{point: point}, %__MODULE__{} = data} ->
+        %__MODULE__{data | not_found_replies: 0, intersection_found?: true}
+        |> pass_intersection(point)
+        |> start_sync()
 
       {:error, :intersection_not_found} when resuming? ->
         resume_points_not_found(data)
@@ -439,32 +458,75 @@ defmodule Xander.ChainSync do
 
   def catching_up(type, event, _data), do: ignore_event(:catching_up, type, event)
 
-  # A client that got no event has no state that depends on the recent points.
-  # Dropping them makes the next connection use sync_from again. The points of
-  # sync_from: {:points, points} are the checkpoint of the client, so they are
-  # not dropped.
+  # The client must undo the blocks after the intersection point, if there are
+  # any. This does not wait for the msgRollBackward to that point, because not
+  # all nodes send it. If it follows, it is to the newest point, and is not
+  # passed to the client.
+  defp pass_intersection(%__MODULE__{} = data, point) do
+    rollback_point = rollback_point(point)
+
+    if rollback_point == RecentPoints.newest(data.recent_points),
+      do: {:ok, data},
+      else: rollback(data, point, rollback_point)
+  end
+
+  # What the process does depends on what the client and the node did before:
+  #
+  #   * A client that got no event has no state that depends on the recent
+  #     points. Dropping them makes the next connection use sync_from again. The
+  #     points of sync_from: {:points, points} are the checkpoint of the client,
+  #     so they are not dropped.
+  #   * If the node never found one of these points, they can be of another
+  #     network or have an incorrect hash. More replies do not change that, so
+  #     the process stops.
+  #   * The others connect again and send the same points, because a node that is
+  #     behind for a short time (a restart, a load balancer, a resync) gives the
+  #     same reply. They stop after @max_not_found_replies of these replies.
   defp resume_points_not_found(%__MODULE__{} = data) do
-    if data.event_passed? or match?({:points, _}, data.sync_from) do
-      # There can be 1,000 points, so only the newest and the oldest are logged.
-      points = resume_points(data)
+    checkpoint? = match?({:points, _}, data.sync_from)
 
-      Logger.error(
-        "Could not resume chain sync: none of the points sent to the node is on its chain. " <>
-          "Number of points: #{length(points)}, newest: #{inspect(hd(points))}, " <>
-          "oldest: #{inspect(List.last(points))}"
-      )
-
-      _ = Transport.close(data.transport, data.socket)
-      {:stop, {:shutdown, :intersection_not_found}, %__MODULE__{data | socket: nil}}
-    else
-      Logger.error(
-        "Could not find the start point of chain sync on the node's chain. " <>
-          "The client got no event yet: connecting again to sync from sync_from. Point: " <>
-          inspect(RecentPoints.newest(data.recent_points))
-      )
-
-      disconnect_and_retry(%__MODULE__{data | recent_points: RecentPoints.new()})
+    cond do
+      not data.event_passed? and not checkpoint? -> retry_from_sync_from(data)
+      not data.intersection_found? -> stop_at_points_not_found(data)
+      data.not_found_replies + 1 < @max_not_found_replies -> retry_resume_points(data)
+      true -> stop_at_points_not_found(data)
     end
+  end
+
+  defp retry_from_sync_from(%__MODULE__{} = data) do
+    Logger.error(
+      "Could not find the start point of chain sync on the node's chain. " <>
+        "The client got no event yet: connecting again to sync from sync_from. Point: " <>
+        inspect(RecentPoints.newest(data.recent_points))
+    )
+
+    disconnect_and_retry(%__MODULE__{data | recent_points: RecentPoints.new()})
+  end
+
+  defp retry_resume_points(%__MODULE__{} = data) do
+    data = %__MODULE__{data | not_found_replies: data.not_found_replies + 1}
+
+    Logger.warning(
+      points_not_found_message(data) <>
+        ". Connecting again, reply #{data.not_found_replies} of #{@max_not_found_replies}"
+    )
+
+    disconnect_and_retry(data)
+  end
+
+  defp stop_at_points_not_found(%__MODULE__{} = data) do
+    Logger.error(points_not_found_message(data))
+    _ = Transport.close(data.transport, data.socket)
+    {:stop, {:shutdown, :intersection_not_found}, %__MODULE__{data | socket: nil}}
+  end
+
+  # There can be 1,000 points, so only the newest and the oldest are logged.
+  defp points_not_found_message(data) do
+    points = resume_points(data)
+
+    "Could not resume chain sync: none of the points sent to the node is on its chain. " <>
+      "Number of points: #{length(points)}, newest: #{inspect(hd(points))}, " <>
+      "oldest: #{inspect(List.last(points))}"
   end
 
   defp find_intersection(%__MODULE__{transport: transport, socket: socket} = data) do
@@ -472,18 +534,18 @@ defmodule Xander.ChainSync do
       with {:ok, %IntersectionTarget{} = target} <-
              Intersection.find_target(transport, socket, data.sync_from, data.network),
            point = target_point(target),
-           {:ok, _intersect} <-
+           {:ok, intersect} <-
              Intersection.find_intersection(transport, socket, [wire_point(point)]) do
-        {:ok, %__MODULE__{data | recent_points: RecentPoints.new([point])}}
+        {:ok, intersect, %__MODULE__{data | recent_points: RecentPoints.new([point])}}
       end
     else
       points = resume_points(data)
 
       Logger.debug("Resuming chain sync from #{inspect(RecentPoints.newest(data.recent_points))}")
 
-      with {:ok, _intersect} <-
+      with {:ok, intersect} <-
              Intersection.find_intersection(transport, socket, Enum.map(points, &wire_point/1)) do
-        {:ok, data}
+        {:ok, intersect, data}
       end
     end
   end
@@ -503,7 +565,10 @@ defmodule Xander.ChainSync do
   defp wire_point(:origin), do: :origin
   defp wire_point({slot, hash}), do: {slot, Base.decode16!(hash, case: :lower)}
 
-  defp start_sync(%__MODULE__{} = data) do
+  # The client closed the connection at the intersection.
+  defp start_sync({:close, data}), do: transition({:close, data})
+
+  defp start_sync({:ok, %__MODULE__{} = data}) do
     Logger.debug("starting chainsync")
 
     %__MODULE__{data | in_flight: 0, intersecting?: true, buffer: MessageBuffer.new()}

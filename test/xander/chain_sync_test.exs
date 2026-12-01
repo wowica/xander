@@ -799,6 +799,12 @@ defmodule Xander.ChainSyncTest do
       do: {slot, Base.encode16(hash, case: :lower)} in Process.get(:node_points)
   end
 
+  defmodule RecordingIntersectClient do
+    defdelegate send(socket, data), to: IntersectNodeClient
+    defdelegate recv(socket, length, timeout), to: IntersectNodeClient
+    defdelegate close(socket), to: Xander.ChainSyncTest.RecordingCloseClient
+  end
+
   defmodule RecordingSetoptsModule do
     def setopts(_socket, opts) do
       send(self(), {:setopts, opts})
@@ -1249,7 +1255,7 @@ defmodule Xander.ChainSyncTest do
       %ChainSync{transport: %Transport{} = transport} = data = sync_and_disconnect(2)
       socket = {:test_response, build_intersect_not_found_response()}
       transport = %Transport{transport | client: RecordingCloseClient}
-      data = %ChainSync{data | transport: transport, socket: socket}
+      data = %ChainSync{data | transport: transport, socket: socket, not_found_replies: 59}
 
       log =
         capture_log(fn ->
@@ -1276,7 +1282,7 @@ defmodule Xander.ChainSyncTest do
 
       log =
         capture_log(fn ->
-          data = %ChainSync{data | recent_points: recent}
+          data = %ChainSync{data | recent_points: recent, not_found_replies: 59}
 
           assert {:stop, {:shutdown, :intersection_not_found}, %ChainSync{}} =
                    ChainSync.catching_up(:internal, :find_intersection, data)
@@ -1352,11 +1358,14 @@ defmodule Xander.ChainSyncTest do
     end
   end
 
-  defmodule StopOnRollbackHandler do
+  defmodule StopAtRollbackHandler do
     use Xander.ChainSync
 
     @impl Xander.ChainSync
-    def handle_block(_block, state), do: {:ok, :next_block, state}
+    def handle_block(block, state) do
+      send(state.test_pid, {:block_received, block})
+      {:ok, :next_block, state}
+    end
 
     @impl Xander.ChainSync
     def handle_rollback(point, state) do
@@ -1436,6 +1445,20 @@ defmodule Xander.ChainSyncTest do
       {:stop, reason, %ChainSync{socket: nil}} ->
         {:stop, reason, log}
     end
+  end
+
+  # Connects to a node that never has one of the points, until the process
+  # stops. It keeps the points until then.
+  defp find_no_point_until_stop(%ChainSync{} = data) do
+    result =
+      Enum.reduce(1..59, data, fn reply, data ->
+        assert {:retry, retry_data, _log} = find_intersection_with_no_point(data)
+        assert retry_data.not_found_replies == reply
+        assert retry_data.recent_points == data.recent_points
+        retry_data
+      end)
+
+    assert {:stop, _reason, _log} = find_intersection_with_no_point(result)
   end
 
   describe "catching_up/3 :find_intersection after a disconnect before the first event" do
@@ -1526,7 +1549,7 @@ defmodule Xander.ChainSyncTest do
 
       # A second rollback to the origin is an event.
       data = data |> deliver([build_roll_backward_origin_response()]) |> lose_connection()
-      assert {:stop, _reason, _log} = find_intersection_with_no_point(data)
+      assert {:stop, _reason, _log} = find_no_point_until_stop(data)
     end
   end
 
@@ -1556,7 +1579,7 @@ defmodule Xander.ChainSyncTest do
         data = data |> resume() |> deliver([build_roll_backward_to(newest)]) |> lose_connection()
 
         assert {:stop, {:shutdown, :intersection_not_found}, log} =
-                 find_intersection_with_no_point(data)
+                 find_no_point_until_stop(data)
 
         assert log =~ "Could not resume chain sync"
         refute log =~ "Could not find the start point of chain sync"
@@ -1575,7 +1598,7 @@ defmodule Xander.ChainSyncTest do
         |> lose_connection()
 
       assert {:stop, {:shutdown, :intersection_not_found}, _log} =
-               find_intersection_with_no_point(data)
+               find_no_point_until_stop(data)
     end
 
     # The client closes the connection, but it got the event.
@@ -1584,7 +1607,7 @@ defmodule Xander.ChainSyncTest do
 
       for {client_module, message} <- [
             {CloseAfterBlockHandler, build_roll_forward_response(33, 4)},
-            {StopOnRollbackHandler, build_roll_backward_to(block_point(31))}
+            {StopAtRollbackHandler, build_roll_backward_to(block_point(31))}
           ] do
         data = first_connection_at_tip(queued_data(client_module), tip)
         data = %ChainSync{data | state: %{test_pid: self()}}
@@ -1593,36 +1616,60 @@ defmodule Xander.ChainSyncTest do
                  ChainSync.syncing(:info, tcp(data, message), data)
 
         assert {:stop, {:shutdown, :intersection_not_found}, _log} =
-                 find_intersection_with_no_point(data)
+                 find_no_point_until_stop(data)
       end
     end
   end
 
   # The points are the checkpoint of the client.
   describe "catching_up/3 :find_intersection with sync_from: {:points, points}" do
-    test "stops when none of the points is on the node's chain, also before the first event" do
-      points = [block_point(9), block_point(8)]
+    # The points or the network can be wrong, and more replies do not change that.
+    test "stops at the first reply when the node never found one of the points" do
+      data = started_with(given_points(3))
 
-      first_connection = %ChainSync{
-        queued_data()
-        | sync_from: {:points, points},
-          recent_points: RecentPoints.new(points),
-          in_flight: 0
-      }
+      # A connection that gives no reply says nothing about the points.
+      {result, _log} =
+        with_log(fn -> ChainSync.catching_up(:internal, :find_intersection, data) end)
 
-      Process.put(:queued_recv, build_intersect_found_at(block_point(9)))
+      assert {:next_state, :disconnected, %ChainSync{} = no_reply, _retry} = result
 
-      assert {:next_state, :syncing, data} =
-               ChainSync.catching_up(:internal, :find_intersection, first_connection)
-
-      reconnect = data |> deliver([build_roll_backward_to(block_point(9))]) |> lose_connection()
-
-      for data <- [first_connection, reconnect] do
+      for data <- [data, no_reply] do
         assert {:stop, {:shutdown, :intersection_not_found}, log} =
                  find_intersection_with_no_point(data)
 
         assert log =~ "Could not resume chain sync"
+        refute log =~ "Connecting again"
       end
+    end
+
+    test "keeps the points, and stops after 60 replies, when the node found one of them before" do
+      points = given_points(3)
+      assert {:syncing, _sent, data} = connect(started_with(points), points)
+
+      # Lost before the first reply, and after the skipped rollback. Neither is
+      # an event.
+      before_reply = lose_connection(data)
+      after_rollback = data |> deliver([build_roll_backward_to(hd(points))]) |> lose_connection()
+
+      for data <- [before_reply, after_rollback] do
+        refute data.event_passed?
+
+        assert {:stop, {:shutdown, :intersection_not_found}, log} =
+                 find_no_point_until_stop(data)
+
+        assert log =~ "Could not resume chain sync"
+      end
+    end
+
+    test "syncs when the node has the points again" do
+      points = given_points(3)
+      assert {:syncing, _sent, data} = connect(started_with(points), points)
+      assert {:retry, data, _log} = data |> lose_connection() |> find_intersection_with_no_point()
+      assert {:retry, data, _log} = find_intersection_with_no_point(data)
+      flush_mailbox()
+
+      assert {:syncing, ^points, data} = connect(data, points)
+      assert data.not_found_replies == 0
     end
 
     test "finds the only given point that is on the node's chain" do
@@ -1678,15 +1725,19 @@ defmodule Xander.ChainSyncTest do
         assert [find_intersect] = sent_requests()
         assert find_intersect_points(find_intersect) == points
 
-        # Lost after an older point was found, and before its rollback.
-        oldest = List.last(points)
-        assert {:syncing, ^points, data} = connect(data, [oldest])
-        refute data.event_passed?
+        # An older point is found, so the client gets the rollback at once. Lost
+        # before the msgRollBackward of the node.
+        if count > 1 do
+          {slot, _hash} = oldest = List.last(points)
+          assert {:syncing, ^points, data} = connect(data, [oldest])
+          assert_received {:rollback_received, %{slot_number: ^slot}}
+          assert data.event_passed?
+          assert {:syncing, [^oldest], data} = data |> lose_connection() |> connect(points)
+          deliver(data, [build_roll_backward_to(oldest), build_roll_forward_response(9_999, 4)])
+          refute_received {:rollback_received, _}
+          assert_received {:block_received, %{block_number: 9_999}}
+        end
 
-        assert {:syncing, ^points, data} = data |> lose_connection() |> connect(points)
-        deliver(data, [build_roll_backward_to(newest), build_roll_forward_response(9_999, 4)])
-        refute_received {:rollback_received, _}
-        assert_received {:block_received, %{block_number: 9_999}}
         flush_mailbox()
       end
     end
@@ -1783,7 +1834,8 @@ defmodule Xander.ChainSyncTest do
       assert stop_log(started_with(given_points(5_000))) =~ stop_message(1_000, 5_000, 1)
 
       # After the first event, with a sync_from that is not {:points, points}.
-      log = stop_log(sync_and_disconnect(30))
+      data = sync_and_disconnect(30)
+      assert {:stop, _reason, log} = find_no_point_until_stop(data)
       assert log =~ "Number of points: 26, newest: #{inspect(block_point(30))}, "
       assert log =~ "oldest: #{inspect(block_point(0))}\n"
     end
@@ -1853,6 +1905,7 @@ defmodule Xander.ChainSyncTest do
       flush_mailbox()
     end
 
+    # The log of a process that never found one of its points.
     defp stop_log(data) do
       assert {:stop, {:shutdown, :intersection_not_found}, log} =
                find_intersection_with_no_point(data)
@@ -2052,22 +2105,6 @@ defmodule Xander.ChainSyncTest do
 
   defmodule FailingSetoptsModule do
     def setopts(_socket, _opts), do: {:error, :einval}
-  end
-
-  defmodule StopAtRollbackHandler do
-    use Xander.ChainSync
-
-    @impl Xander.ChainSync
-    def handle_block(block, state) do
-      send(state.test_pid, {:block_received, block})
-      {:ok, :next_block, state}
-    end
-
-    @impl Xander.ChainSync
-    def handle_rollback(point, state) do
-      send(state.test_pid, {:rollback_received, point})
-      {:ok, :stop}
-    end
   end
 
   # Syncing, with the given number of requests in flight.
@@ -2537,17 +2574,22 @@ defmodule Xander.ChainSyncTest do
       blocks = Enum.map(1..3, &build_roll_forward_response(&1, 4))
       data = data |> deliver([build_roll_backward_to(block_point(0)) | blocks])
 
-      data = lose_connection(data)
-      assert {:syncing, _points, data} = connect(data, [block_point(1), block_point(0)])
-      flush_mailbox()
+      data = data |> lose_connection() |> with_client(RecordingIntersectClient)
+      %ChainSync{socket: socket} = data
+      Process.put(:node_points, [block_point(1), block_point(0)])
 
-      data = with_client(data, RecordingCloseClient)
-      bytes = build_roll_backward_to(block_point(1)) <> build_roll_forward_response(2, 5)
+      # No action, so no retry.
+      assert {:next_state, :disconnected, %ChainSync{socket: nil} = data} =
+               ChainSync.catching_up(:internal, :find_intersection, data)
 
-      assert {:next_state, :disconnected, %ChainSync{socket: nil}} =
-               ChainSync.syncing(:info, tcp(data, bytes), data)
-
+      assert [find_intersect] = sent_requests()
+      assert hd(find_intersect_points(find_intersect)) == block_point(3)
       assert effects() == [{:rollback, block_slot(1)}, :closed]
+      assert RecentPoints.newest(data.recent_points) == block_point(1)
+
+      # A block that arrived before the socket was closed.
+      late_block = {:tcp, socket, build_roll_forward_response(2, 5)}
+      assert ChainSync.disconnected(:info, late_block, data) == :keep_state_and_data
     end
   end
 
@@ -2593,6 +2635,85 @@ defmodule Xander.ChainSyncTest do
       assert {:syncing, _points, data} = connect(data, [block_point(2)])
       data = deliver(data, [build_await_reply_response()])
       assert_one_rollback(data, block_point(2))
+    end
+  end
+
+  # Not all nodes send a msgRollBackward to the intersection after
+  # msgIntersectFound.
+  describe "an intersection that is older than the last block" do
+    test "is passed to the client without a msgRollBackward" do
+      data = sync_and_disconnect(3)
+      assert {:syncing, _points, data} = connect(data, [block_point(1)])
+      {slot, hash} = block_point(1)
+      assert_received {:rollback_received, %{slot_number: ^slot, block_hash: ^hash}}
+
+      data = deliver(data, [build_roll_forward_response(2, 5)])
+      assert_received {:block_received, %{block_number: 2}}
+      refute_received {:rollback_received, _}
+      assert data.recent_points.points == [block_point(2, 5), block_point(1), block_point(0)]
+    end
+
+    test "is passed to the client one time when a msgRollBackward follows" do
+      data = sync_and_disconnect(3)
+      assert {:syncing, _points, data} = connect(data, [block_point(1)])
+      assert_one_rollback(data, block_point(1))
+    end
+
+    test "is not the last rollback when the node's chain changes after it" do
+      data = sync_and_disconnect(3)
+      assert {:syncing, _points, data} = connect(data, [block_point(1)])
+      deliver(data, [build_roll_backward_to(block_point(0))])
+
+      slots = [block_slot(1), block_slot(0)]
+      for slot <- slots, do: assert_received({:rollback_received, %{slot_number: ^slot}})
+    end
+
+    test "is not used when the point was not sent to the node" do
+      data = sync_and_disconnect(3)
+      Process.put(:queued_recv, build_intersect_found_at(block_point(77)))
+
+      log =
+        capture_log(fn ->
+          assert {:next_state, :disconnected, %ChainSync{} = disconnected, _retry} =
+                   ChainSync.catching_up(:internal, :find_intersection, data)
+
+          assert disconnected.recent_points == data.recent_points
+        end)
+
+      assert log =~ "unexpected_point"
+      refute_received {:rollback_received, _}
+    end
+  end
+
+  describe "a node that has none of the points for a short time" do
+    test "does not stop the process, and the count starts again when a point is found" do
+      data = sync_and_disconnect(3)
+
+      for _ <- 1..2, reduce: data do
+        data ->
+          data =
+            Enum.reduce(1..59, data, fn _, data ->
+              assert {:retry, data, _log} = find_intersection_with_no_point(data)
+              data
+            end)
+
+          data = resume(data)
+          assert data.not_found_replies == 0
+          lose_connection(data)
+      end
+
+      refute_received {:rollback_received, _}
+    end
+
+    test "does not count a connection that gives no reply" do
+      data = sync_and_disconnect(3)
+      assert {:retry, data, _log} = find_intersection_with_no_point(data)
+      Process.put(:queued_recv, <<>>)
+
+      {result, _log} =
+        with_log(fn -> ChainSync.catching_up(:internal, :find_intersection, data) end)
+
+      assert {:next_state, :disconnected, %ChainSync{not_found_replies: 1}, _retry} = result
     end
   end
 
