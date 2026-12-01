@@ -1,15 +1,18 @@
 defmodule Xander.ChainSync.Intersection do
   alias Xander.Messages
   alias Xander.MessageBuffer
-  alias Xander.ChainSync.Response
   alias Xander.Transport
-  alias Xander.ChainSync.Response.RollBackward
+  alias Xander.ChainSync.Response
   alias Xander.ChainSync.Response.IntersectFound
+  alias Xander.ChainSync.Response.IntersectNotFound
   alias Xander.ChainSync.Ledger
 
   require Logger
 
   @recv_timeout 10_000
+
+  # A point that is on no chain: no block has the hash 0.
+  @unknown_point {1, <<0::256>>}
 
   # Targets that are known up front don't need the node's tip, so no message
   # is sent before msgFindIntersect. Sending msgRequestNext first is valid per
@@ -30,21 +33,36 @@ defmodule Xander.ChainSync.Intersection do
 
   def find_target(_transport, _socket, {slot_number, block_hash}, _network)
       when is_integer(slot_number) and is_binary(block_hash),
-      do: {:ok, Ledger.custom_point_target(slot_number, block_hash)}
+      do: {:ok, Ledger.custom_point_target(slot_number, String.downcase(block_hash))}
 
-  # Any other value syncs from the node's current tip, which is read from the
-  # msgRollBackward reply to an initial msgRequestNext.
+  # Any other value syncs from the node's current tip. It is read from the
+  # msgIntersectNotFound reply to a msgFindIntersect with a point that does not
+  # exist, because that reply has the tip and sets no read pointer.
+  #
+  # The origin can't be used to read the tip. Dingo keeps the read pointer of the
+  # first msgFindIntersect that finds a point, and ignores the read pointer of
+  # the next ones, although it replies msgIntersectFound to them.
   def find_target(transport, socket, _sync_from, _network) do
-    with :ok <- Transport.send(transport, socket, Messages.next_request()),
-         {:ok, intersection_response} <- Transport.recv(transport, socket, 0, @recv_timeout),
-         {:ok, %RollBackward{tip: tip}} <- Response.parse_response(intersection_response) do
-      {:ok, Ledger.custom_point_target(tip.slot_number, tip.hash)}
+    with :ok <- Transport.send(transport, socket, Messages.find_intersection([@unknown_point])),
+         {:ok, %IntersectNotFound{tip: tip}} <-
+           recv_message(transport, socket, MessageBuffer.new(), deadline()) do
+      {:ok, tip_target(tip)}
     else
-      {:error, reason} ->
+      error ->
+        reason =
+          case error do
+            {:ok, message} -> {:unexpected_message, message}
+            {:error, reason} -> reason
+          end
+
         Logger.error("Error finding initial intersection: #{inspect(reason)}")
         {:error, :error_finding_initial_intersection}
     end
   end
+
+  defp tip_target(%{slot_number: slot, hash: hash}), do: Ledger.custom_point_target(slot, hash)
+  # The node has no blocks.
+  defp tip_target(_origin), do: Ledger.genesis_target()
 
   def find_intersection(transport, socket, tslot, tbytes) do
     point = if tbytes == nil, do: :origin, else: {tslot, tbytes}
@@ -62,12 +80,14 @@ defmodule Xander.ChainSync.Intersection do
   Returns `{:error, :intersection_not_found}` only when the node replies
   with msgIntersectNotFound, that is, when none of the points is on its
   chain. A reply that is incomplete, can't be decoded or is not expected
-  gives a different error, because it says nothing about the points.
+  gives a different error, because it says nothing about the points. This
+  includes a msgIntersectFound with a point that was not sent.
   """
   def find_intersection(transport, socket, points) when is_list(points) do
-    deadline = System.monotonic_time(:millisecond) + @recv_timeout
-    find_intersection_before(transport, socket, points, deadline)
+    find_intersection_before(transport, socket, points, deadline())
   end
+
+  defp deadline, do: System.monotonic_time(:millisecond) + @recv_timeout
 
   # Public only for the tests, which can't wait until the deadline of
   # find_intersection/3 passes.
@@ -75,22 +95,31 @@ defmodule Xander.ChainSync.Intersection do
   def find_intersection_before(transport, socket, points, deadline) do
     with :ok <- Transport.send(transport, socket, Messages.find_intersection(points)),
          {:ok, message} <- recv_message(transport, socket, MessageBuffer.new(), deadline) do
-      Logger.debug("Find intersection response successful")
-
       case message do
-        %IntersectFound{point: %{slot_number: slot, hash: hash}} = intersect ->
-          Logger.debug("Syncing from slot: #{slot}, block hash: #{hash}")
-          {:ok, intersect}
+        %IntersectFound{point: point} = intersect ->
+          if wire_point(point) in points do
+            log_start(point)
+            {:ok, intersect}
+          else
+            {:error, {:unexpected_point, point}}
+          end
 
-        %IntersectFound{} = intersect ->
-          Logger.debug("Syncing from origin")
-          {:ok, intersect}
+        %IntersectNotFound{} ->
+          {:error, :intersection_not_found}
 
         message ->
           {:error, {:unexpected_message, message}}
       end
     end
   end
+
+  defp log_start(%{slot_number: slot, hash: hash}),
+    do: Logger.debug("Syncing from slot: #{slot}, block hash: #{hash}")
+
+  defp log_start(_origin), do: Logger.debug("Syncing from origin")
+
+  defp wire_point(%{slot_number: slot, bytes: bytes}), do: {slot, bytes}
+  defp wire_point(_origin), do: :origin
 
   # Reads from the socket until a complete message arrives. All the reads
   # share the same deadline.
@@ -103,9 +132,6 @@ defmodule Xander.ChainSync.Intersection do
         with {:ok, bytes} <- recv_bytes(transport, socket, deadline) do
           recv_message(transport, socket, MessageBuffer.append(buffer, bytes), deadline)
         end
-
-      {:error, :intersection_not_found} ->
-        {:error, :intersection_not_found}
 
       {:error, reason} ->
         {:error, {:invalid_message, reason}}

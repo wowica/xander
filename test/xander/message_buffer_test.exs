@@ -79,6 +79,13 @@ defmodule Xander.MessageBufferTest do
              next_message(buffer)
   end
 
+  test "returns an error, and not incomplete, for bytes that are invalid CBOR" do
+    for payload <- [<<0x1C>>, <<0x82, 0x03, 0x1E>>, <<0xFF>>] do
+      buffer = MessageBuffer.append(MessageBuffer.new(), segment(payload))
+      assert {:error, {:invalid_cbor, _reason}} = next_message(buffer)
+    end
+  end
+
   test "is pending when it holds a part of a segment or of a message" do
     part_of_segment = binary_part(segment(@await_reply), 0, 5)
     refute MessageBuffer.pending?(MessageBuffer.new())

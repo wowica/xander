@@ -34,6 +34,10 @@ points are all sent to the node before the first call of `handle_block/2` or
 `handle_rollback/2`, so syncing starts after the newest one that is on the
 node's chain. Of a longer list, only the newest 900 points and at most 100 of
 the older ones are sent.
+- `Xander.CBOR`, an implementation of CBOR as specified by RFC 8949. ChainSync,
+the handshake and the replies to `Xander.Transaction` are decoded with it, because
+it tells invalid bytes from incomplete ones. The rest, and all the encoding, still
+use the `cbor` package.
 - `:max_in_flight` option for `Xander.ChainSync`, the number of msgRequestNext
 pipelined to the node (default 1).
 - `Xander.Messages.find_intersection/1`, which builds a msgFindIntersect with
@@ -68,6 +72,12 @@ connections (via `:gen_tcp`) and SSL connections (via `:ssl`).
 
 ### Changed
 
+- `Xander.ChainSync.Response.decode/1` returns
+`{:ok, %Xander.ChainSync.Response.IntersectNotFound{}}`, with the tip, for
+msgIntersectNotFound, instead of `{:error, :intersection_not_found}`.
+`Xander.ChainSync.Intersection.find_intersection/3` still returns the error. It
+returns `{:error, {:unexpected_point, point}}` when the node finds a point that
+was not sent.
 - `Xander.Handshake.Response.validate/1` returns byte strings in the version
 table of a msgQueryReply as `%Xander.CBOR.Tag{}` instead of `%CBOR.Tag{}`.
 - `Xander.ChainSync` handles each reply from the node in its own event, with
@@ -124,6 +134,18 @@ Other fixes to how messages from the node are read:
   disconnected.
   - A message that can't be decoded stops the process with
   `{:invalid_message, reason}`, instead of crashing or waiting for more data.
+  This includes messages with an unexpected shape and bytes that are not valid
+  CBOR. As a reply to msgFindIntersect, such a message makes the process connect
+  again and keep the points to resume from.
+
+- Fix `Xander.ChainSync` crashing when the tip of the node is the origin, that
+is, when the node has no blocks.
+
+- Fix `Xander.ChainSync` crashing, or connecting again for no reason, when it
+syncs from the tip and the reply to the first msgRequestNext is a msgAwaitReply
+or is split across reads. It now gets the tip from the msgIntersectNotFound reply
+to a msgFindIntersect with a point that does not exist.
+
 - Fix `Xander.ChainSync`, `Xander.Query` and `Xander.Transaction` crashing on some
 replies to the handshake: a msgQueryReply, invalid CBOR, a trailing byte, and a
 refusal in `Xander.Query`. `Xander.Query` and `Xander.Transaction` now close the
@@ -155,8 +177,15 @@ the reply to that transaction. It now closes the connection and connects again.
 - Fix the recent points of `Xander.ChainSync` after a rollback to a point that has
 the same slot as a point of another fork.
 
+- Fix `Xander.ChainSync` stopping at a Conway block whose outer array has an
+indefinite length.
+
 - Fix `Xander.Messages` corrupting messages with a payload above 65,535 bytes. They
 are split into several multiplexer segments.
+
+- Fix `Xander.ChainSync` accepting messages with a negative slot, block number or
+block body size, with a block body size that is not an integer, or with a block
+hash that does not have 32 bytes.
 
 - Fix `Xander.ChainSync` accepting Babbage and Conway block headers with the
 wrong number of header body fields. A malformed header could give the wrong

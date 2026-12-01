@@ -1285,7 +1285,7 @@ defmodule Xander.ChainSyncTest do
   # target.
   defp first_connection_at_tip(%ChainSync{} = data, {slot, _hash} = tip) do
     wire_tip = [[slot, %CBOR.Tag{tag: :bytes, value: point_bytes(tip)}], 100]
-    tip_reply = wrap_in_multiplexer(CBOR.encode([3, [], wire_tip]), 5)
+    tip_reply = wrap_in_multiplexer(CBOR.encode([6, wire_tip]), 5)
 
     # One read for the reply that has the tip.
     Process.put(:queued_recv, tip_reply <> build_intersect_found_at(tip))
@@ -1386,7 +1386,8 @@ defmodule Xander.ChainSyncTest do
       new_tip = block_point(32, 5)
       data = first_connection_at_tip(data, new_tip)
       assert [read_tip, find_intersect, _request] = sent_requests()
-      assert read_tip == next_request()
+      # A point that does not exist.
+      assert find_intersect_points(read_tip) == [{1, String.duplicate("00", 32)}]
       assert find_intersect_points(find_intersect) == [new_tip]
 
       deliver(data, [build_roll_backward_to(new_tip), build_roll_forward_response(33, 5)])
@@ -1646,9 +1647,11 @@ defmodule Xander.ChainSyncTest do
 
         assert length(expected) < 88
 
+        node_points = data.recent_points.points
+
         for _ <- 1..2, reduce: data do
           data ->
-            assert {:syncing, ^expected, data} = data |> lose_connection() |> connect(points)
+            assert {:syncing, ^expected, data} = data |> lose_connection() |> connect(node_points)
             data
         end
       end
@@ -2516,6 +2519,91 @@ defmodule Xander.ChainSyncTest do
       assert {:syncing, _points, data} = connect(data, [block_point(2)])
       data = deliver(data, [build_await_reply_response()])
       assert_one_rollback(data, block_point(2))
+    end
+  end
+
+  describe "a malformed message" do
+    defp malformed_payloads do
+      tip = [[1, %CBOR.Tag{tag: :bytes, value: <<1::256>>}], 1]
+      block = fn bytes -> %CBOR.Tag{tag: 24, value: %CBOR.Tag{tag: :bytes, value: bytes}} end
+
+      [
+        CBOR.encode([2, 1, tip]),
+        CBOR.encode([2, %CBOR.Tag{tag: 24, value: 1}, tip]),
+        CBOR.encode([2, block.(<<0xFF>>), tip]),
+        CBOR.encode([2, block.(<<0x82, 0x07>>), tip]),
+        CBOR.encode([3, 1, tip]),
+        CBOR.encode([3, [1, 2], tip]),
+        CBOR.encode([3, [], 1]),
+        CBOR.encode([3, [], [[1], 1]]),
+        CBOR.encode([5, [1], tip]),
+        CBOR.encode([6, 1]),
+        CBOR.encode([3, [-1, %CBOR.Tag{tag: :bytes, value: <<1::256>>}], tip]),
+        CBOR.encode([3, [1, %CBOR.Tag{tag: :bytes, value: <<1::248>>}], tip]),
+        <<0x81, 0xD8, 32, 0x61, 0xFF>>,
+        CBOR.encode([99]),
+        <<0x1C>>,
+        <<0x82, 0x03, 0x1E>>,
+        <<0xFF>>
+      ]
+    end
+
+    test "stops the process while syncing" do
+      for payload <- malformed_payloads() do
+        {result, log} =
+          with_log(fn ->
+            data = queued_data()
+            ChainSync.syncing(:info, tcp(data, wrap_in_multiplexer(payload, 5)), data)
+          end)
+
+        assert {:stop, {:invalid_message, _reason}, %ChainSync{socket: nil}} = result
+        assert log =~ "Stopping chain sync"
+      end
+    end
+
+    test "connects again, and keeps the recent points, as reply to msgFindIntersect" do
+      data = sync_and_disconnect(3)
+
+      for payload <- malformed_payloads() do
+        Process.put(:queued_recv, wrap_in_multiplexer(payload, 5))
+
+        {result, log} =
+          with_log(fn -> ChainSync.catching_up(:internal, :find_intersection, data) end)
+
+        assert {:next_state, :disconnected, %ChainSync{} = disconnected,
+                [{:state_timeout, 5_000, :retry_connect}]} = result
+
+        assert disconnected.recent_points == data.recent_points
+        assert log =~ "Find intersection failed: {:invalid_message, "
+      end
+    end
+  end
+
+  # The tip is [[], 0].
+  describe "a node that has no blocks" do
+    defp origin_reply(type), do: wrap_in_multiplexer(CBOR.encode([type, [], [[], 0]]), 5)
+    defp origin_not_found, do: wrap_in_multiplexer(CBOR.encode([6, [[], 0]]), 5)
+
+    test "syncs from the origin when the target is the tip, and then gets the first block" do
+      Process.put(:queued_recv, origin_not_found() <> origin_reply(5))
+      Process.put(:recv_chunk_size, byte_size(origin_not_found()))
+      data = %ChainSync{queued_data() | sync_from: nil, in_flight: 0}
+
+      assert {:next_state, :syncing, data} =
+               ChainSync.catching_up(:internal, :find_intersection, data)
+
+      assert [_read_tip, find_intersect, _request] = sent_requests()
+      assert find_intersect_points(find_intersect) == [:origin]
+
+      deliver(data, [origin_reply(3), build_roll_forward_response(0, 4)])
+      refute_received {:rollback_received, _}
+      assert_received {:block_received, %{block_number: 0}}
+    end
+
+    test "gives a rollback to the origin when it is reset while syncing" do
+      data = queued_data() |> deliver([build_roll_forward_response(1, 4), origin_reply(3)])
+      assert_received {:rollback_received, %{slot_number: nil, block_hash: nil}}
+      assert data.recent_points.points == [:origin]
     end
   end
 
