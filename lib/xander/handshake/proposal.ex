@@ -3,6 +3,8 @@ defmodule Xander.Handshake.Proposal do
   Builds handshake messages for node-to-client communication.
   """
 
+  alias Xander.CBOR
+
   @type network_type :: :mainnet | :preprod | :preview | :sanchonet | :yaci_devkit
 
   @network_magic [

@@ -1,6 +1,7 @@
 defmodule Xander.MessagesTest do
   use ExUnit.Case
 
+  alias Xander.CBOR
   alias Xander.Messages
 
   doctest Xander.Messages
@@ -21,6 +22,14 @@ defmodule Xander.MessagesTest do
       assert {:ok, [4, decoded], ""} = CBOR.decode(payload)
       assert Enum.map(decoded, fn [slot, tag] -> {slot, tag.value} end) == points
     end
+  end
+
+  # Fixed bytes, so that this does not depend on the CBOR decoder.
+  test "builds the exact bytes of a transaction submission" do
+    <<_timestamp::32, 0, 6, size::16, payload::binary>> = Messages.transaction("84A0a0f5f6")
+
+    assert Base.encode16(payload, case: :lower) == "82008206d8184584a0a0f5f6"
+    assert size == byte_size(payload)
   end
 
   defp segments(

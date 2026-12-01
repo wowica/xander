@@ -8,6 +8,10 @@ defmodule Xander.Handshake do
   alias Xander.MessageBuffer
   alias Xander.Transport
 
+  # The largest reply to the handshake, in bytes. Normally it has less than 1 kB, so
+  # this leaves room for a long refusal text.
+  @max_reply_size 65_536
+
   @doc """
   Sends the proposed versions (see `Xander.Handshake.Proposal`) and returns the
   reply of the node.
@@ -15,7 +19,9 @@ defmodule Xander.Handshake do
   Reads until the reply is complete, for at most `timeout` milliseconds.
 
   Returns `{:refused, response}` when the node refuses the versions, and
-  `{:error, reason}` for each other reply that is not an accepted version.
+  `{:error, reason}` for each other reply that is not an accepted version. The
+  reason is `:message_too_large` for a reply of more than #{@max_reply_size} bytes, which is
+  not decoded.
   """
   @spec propose(Transport.t(), any(), binary(), non_neg_integer()) ::
           {:ok, struct()} | {:refused, struct()} | {:error, term()}
@@ -33,13 +39,20 @@ defmodule Xander.Handshake do
     with {:ok, bytes} <- recv_bytes(transport, socket, deadline) do
       buffer = MessageBuffer.append(buffer, bytes)
 
-      case Response.validate_payload(buffer.payload) do
+      case decode_response(buffer.payload) do
         {:error, :incomplete_cbor_data} -> recv_response(transport, socket, buffer, deadline)
         {:versions, versions} -> {:error, {:unexpected_message, {:versions, versions}}}
         result -> result
       end
     end
   end
+
+  # The size is checked first, because decoding a message can use much more memory
+  # than its size.
+  defp decode_response(payload) when byte_size(payload) > @max_reply_size,
+    do: {:error, :message_too_large}
+
+  defp decode_response(payload), do: Response.validate_payload(payload)
 
   # A read with a timeout of 0 returns the bytes that are there, so there is no
   # read after the deadline.

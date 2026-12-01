@@ -1,4 +1,6 @@
 defmodule Xander.Query.Response do
+  alias Xander.CBOR
+
   # See the CDDL for details on mapping of messages to numbers.
   # https://github.com/IntersectMBO/ouroboros-network/blob/main/ouroboros-network-protocols/cddl/specs/local-state-query.cddl
   @message_response 4
@@ -13,32 +15,32 @@ defmodule Xander.Query.Response do
 
       # Current tip query response (slot number and block hash)
       iex> block_bytes = <<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15>>
-      iex> payload = CBOR.encode([4, [12345, %CBOR.Tag{tag: :bytes, value: block_bytes}]])
+      iex> payload = Xander.CBOR.encode([4, [12345, %Xander.CBOR.Tag{tag: :bytes, value: block_bytes}]])
       iex> binary = Xander.Util.plex_encode(payload)
       iex> Xander.Query.Response.parse_response(binary)
       {:ok, {12345, "000102030405060708090a0b0c0d0e0f"}}
 
       # Current block height query response
-      iex> payload = CBOR.encode([4, [1, 123456]])
+      iex> payload = Xander.CBOR.encode([4, [1, 123456]])
       iex> binary = Xander.Util.plex_encode(payload)
       iex> Xander.Query.Response.parse_response(binary)
       {:ok, 123456}
 
       # Epoch number query response
-      iex> payload = CBOR.encode([4, [42]])
+      iex> payload = Xander.CBOR.encode([4, [42]])
       iex> binary = Xander.Util.plex_encode(payload)
       iex> Xander.Query.Response.parse_response(binary)
       {:ok, 42}
 
       # Generic response
-      iex> tag = %CBOR.Tag{tag: :bytes, value: "some data"}
-      iex> payload = CBOR.encode([4, tag])
+      iex> tag = %Xander.CBOR.Tag{tag: :bytes, value: "some data"}
+      iex> payload = Xander.CBOR.encode([4, tag])
       iex> binary = Xander.Util.plex_encode(payload)
       iex> Xander.Query.Response.parse_response(binary)
-      {:ok, %CBOR.Tag{tag: :bytes, value: "some data"}}
+      {:ok, %Xander.CBOR.Tag{tag: :bytes, value: "some data"}}
 
       # Error case - invalid CBOR format
-      iex> payload = CBOR.encode(["not a valid response"])
+      iex> payload = Xander.CBOR.encode(["not a valid response"])
       iex> binary = Xander.Util.plex_encode(payload)
       iex> Xander.Query.Response.parse_response(binary)
       {:error, :invalid_cbor}
@@ -57,6 +59,8 @@ defmodule Xander.Query.Response do
       {:ok, %{payload: cbor_response_payload}} ->
         case CBOR.decode(cbor_response_payload) do
           {:ok, decoded, ""} -> parse_cbor(decoded)
+          # A reply is exactly one CBOR item, so bytes after it are an error too.
+          {:ok, _decoded, _rest} -> {:error, :error_decoding_cbor}
           {:error, _reason} -> {:error, :error_decoding_cbor}
         end
 

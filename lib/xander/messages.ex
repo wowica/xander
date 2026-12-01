@@ -3,6 +3,8 @@ defmodule Xander.Messages do
   This module builds protocol messages ready to be sent to the server.
   """
 
+  alias Xander.CBOR
+
   @mini_protocols %{
     handshake: 0,
     chain_sync: 5,

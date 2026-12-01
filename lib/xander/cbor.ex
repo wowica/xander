@@ -48,8 +48,12 @@ defmodule Xander.CBOR do
       array, map or string, or in place of a map value.
     * `:invalid_input` - the input is not a binary.
 
-  A bignum of more than 131,072 bytes is well-formed, but is not decoded. It
-  returns `:bignum_too_large`.
+  Some input is well-formed, but is not decoded, because the runtime can't
+  represent it or because decoding it would use too much memory:
+
+    * `:bignum_too_large` - a bignum of more than 131,072 bytes.
+    * `:nesting_too_deep` - arrays, maps and tags nested more than 131,072 levels
+      deep.
 
   Validity checks ([RFC 8949 §5.3](https://www.rfc-editor.org/rfc/rfc8949.html#section-5.3))
   are only made in strict mode. By default, the last entry wins when a map has
@@ -59,11 +63,34 @@ defmodule Xander.CBOR do
   `{:invalid_tag_content, tag_number}` instead. Strict mode checks the content
   of tags 0 to 5, 24, 32 to 34 and 36.
 
+  ### Date/time strings
+
+  Tag 0 is decoded to a `DateTime` in UTC, with the fraction of the second cut
+  off after microseconds. Text that `DateTime.from_iso8601/1` does not accept, or
+  that has a year outside of -9999..9999 in UTC, is returned as
+  `%Xander.CBOR.Tag{tag: 0, value: text}`.
+
+  Strict mode accepts only the date-times of
+  [RFC 3339 §5.6](https://www.rfc-editor.org/rfc/rfc3339.html#section-5.6), except
+  for those with a year outside of -9999..9999 in UTC. Some that it accepts have
+  no `DateTime`, so these are also returned as `%Xander.CBOR.Tag{tag: 0, value: text}`:
+  a lowercase `t` or `z`, the offset `-00:00` and leap seconds. A second of 60 is
+  accepted as a leap second at 23:59:60 UTC on June 30 and December 31 of any year.
+
   ## Encoding
 
   Encoding uses preferred serialization ([RFC 8949 §4.1](https://www.rfc-editor.org/rfc/rfc8949.html#section-4.1)):
   arguments are as short as possible, floats use the shortest format that
   preserves their value and every item is encoded with a definite length.
+
+  A text string that is not valid UTF-8 raises `ArgumentError`, also when it was
+  returned by `decode/2` without strict mode. A map with keys that encode to the
+  same bytes, such as `%{:a => 1, "a" => 2}`, raises `ArgumentError` as well.
+
+  A `DateTime` with a year outside of -9999..9999 raises `ArgumentError`. Negative
+  years are not valid in tag 0, and other decoders may reject them. They are
+  encoded because `decode/2` returns them when not in strict mode, and for text
+  such as `0000-01-01T00:00:00+01:00` also in strict mode.
 
   Map entries are emitted in the order the map is enumerated. Pass
   `deterministic: true` to sort map keys as required by the core deterministic
@@ -85,6 +112,7 @@ defmodule Xander.CBOR do
           | :unexpected_break
           | :invalid_input
           | :bignum_too_large
+          | :nesting_too_deep
           | :duplicate_map_key
           | :invalid_utf8
           | {:invalid_tag_content, non_neg_integer()}
@@ -93,7 +121,10 @@ defmodule Xander.CBOR do
   Encodes an Elixir term as a CBOR data item.
 
   Raises `ArgumentError` for terms that have no CBOR representation, such as
-  PIDs or structs other than the ones listed in the moduledoc.
+  PIDs or structs other than the ones listed in the moduledoc, for text that is
+  not valid UTF-8, for maps with keys that encode to the same bytes and for a
+  `DateTime` with a year outside of -9999..9999. See "Encoding" in the module
+  documentation.
 
   ## Options
 
@@ -127,7 +158,7 @@ defmodule Xander.CBOR do
   Returns `{:ok, value, rest}`, where `rest` holds the bytes that follow the
   data item, or `{:error, reason}` when the input is not a well-formed data
   item (or not a valid one, in strict mode), or when it has a bignum that is too
-  large.
+  large or is nested too deep. It does not raise for any binary.
 
   ## Options
 

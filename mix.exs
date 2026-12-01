@@ -9,7 +9,7 @@ defmodule Xander.MixProject do
     [
       app: :xander,
       version: @version,
-      elixir: "~> 1.16",
+      elixir: "~> 1.18",
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       description: description(),
@@ -29,7 +29,6 @@ defmodule Xander.MixProject do
 
   defp deps do
     [
-      {:cbor, "~> 1.0"},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.29", only: :dev, runtime: false}
     ]

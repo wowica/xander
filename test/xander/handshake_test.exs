@@ -3,6 +3,7 @@ defmodule Xander.HandshakeTest do
 
   import ExUnit.CaptureLog
 
+  alias Xander.CBOR
   alias Xander.Handshake
   alias Xander.Handshake.Response
   alias Xander.Query
@@ -97,6 +98,106 @@ defmodule Xander.HandshakeTest do
 
     Process.put(:send_result, {:error, :closed})
     assert {:error, :closed} = propose([])
+  end
+
+  describe "the limit on the size of the reply" do
+    @max_size 65_536
+
+    # A refusal of exactly the given number of bytes.
+    defp refusal(size) do
+      head = <<0x82, 2, 0x83, 2, 0x19, 32784::16, 0x7A>>
+      text_size = size - byte_size(head) - 4
+      head <> <<text_size::32>> <> :binary.copy("x", text_size)
+    end
+
+    defp chunks(binary, size) when byte_size(binary) <= size, do: [binary]
+
+    defp chunks(binary, size) do
+      <<chunk::binary-size(^size), rest::binary>> = binary
+      [chunk | chunks(rest, size)]
+    end
+
+    defp reads(payload, read_size) do
+      bytes = payload |> chunks(12_288) |> Enum.map_join(&segment/1)
+      chunks(bytes, read_size)
+    end
+
+    for read_size <- [100_000, 9_216, 64] do
+      test "accepts a complete reply of 65,535 and 65,536 bytes, in reads of #{read_size}" do
+        for size <- [@max_size - 1, @max_size] do
+          assert byte_size(refusal(size)) == size
+
+          assert {:refused, %Response{type: :refused}} =
+                   propose(reads(refusal(size), unquote(read_size)))
+        end
+      end
+
+      test "refuses a complete reply of 65,537 bytes, in reads of #{read_size}" do
+        assert propose(reads(refusal(@max_size + 1), unquote(read_size))) ==
+                 {:error, :message_too_large}
+      end
+
+      test "refuses an incomplete reply after 65,537 bytes, in reads of #{read_size}" do
+        part = binary_part(refusal(100_000), 0, @max_size + 1)
+
+        assert propose(reads(part, unquote(read_size))) == {:error, :message_too_large}
+        assert Process.get(:chunks) == []
+      end
+
+      test "waits for the rest of a reply after 65,536 bytes, in reads of #{read_size}" do
+        part = binary_part(refusal(100_000), 0, @max_size)
+        assert propose(reads(part, unquote(read_size))) == {:error, :timeout}
+      end
+    end
+
+    test "does not read more of a reply that is too large" do
+      chunks = chunks(reads(refusal(200_000), 1_000_000) |> hd(), 9_216)
+      assert propose(chunks) == {:error, :message_too_large}
+
+      # The segments that have the first 73,728 bytes are in the first 9 reads.
+      assert length(Process.get(:chunks)) == length(chunks) - 9
+    end
+
+    # Decoding gives another error for these payloads, or uses much memory.
+    test "is checked before the reply is decoded" do
+      for payload <- [
+            :binary.copy(<<0xFF>>, @max_size + 1),
+            @accept <> :binary.copy(<<0>>, @max_size),
+            @query_reply <> :binary.copy(<<0>>, @max_size)
+          ] do
+        assert propose(reads(payload, 100_000)) == {:error, :message_too_large}
+      end
+
+      payload = :binary.copy(<<0xFF>>, @max_size)
+
+      assert propose(reads(payload, 100_000)) ==
+               {:error, {:invalid_cbor, :unexpected_break}}
+
+      assert propose(reads(@accept <> :binary.copy(<<0>>, @max_size - byte_size(@accept)), 9_216)) ==
+               {:error, :trailing_bytes}
+    end
+
+    test "does not count the multiplexer headers" do
+      bytes = refusal(@max_size) |> chunks(1_000) |> Enum.map_join(&segment/1)
+      assert byte_size(bytes) > @max_size
+      assert {:refused, %Response{}} = propose([bytes])
+    end
+
+    test "makes Xander.Query and Xander.Transaction log, close the socket and try again" do
+      for {module, data} <- [{Query, %Query{}}, {Transaction, %Transaction{}}] do
+        Process.put(:chunks, reads(refusal(@max_size + 1), 9_216))
+        socket = make_ref()
+        data = %{data | transport: transport(), socket: socket, network: :preview}
+
+        {result, log} = with_log(fn -> module.connected(:internal, :establish, data) end)
+
+        assert {:next_state, :disconnected, %^module{}, [{:state_timeout, 5_000, :retry_connect}]} =
+                 result
+
+        assert log =~ "Error establishing connection :message_too_large"
+        assert_received {:closed, ^socket}
+      end
+    end
   end
 
   for {name, reply} <- [

@@ -309,6 +309,145 @@ defmodule Xander.CBORTest do
       end
     end
 
+    # A date/time or URI of any length, tagged with the given tag number.
+    defp tagged_text(number, text),
+      do: <<0xD8, number, 0x7A, byte_size(text)::32, text::binary>>
+
+    test "keeps a date/time with a UTC year outside of -9999..9999, and rejects it when strict" do
+      for text <- [
+            "9999-12-31T23:59:59-01:00",
+            "-9999-01-01T00:00:00+01:00",
+            "9999-12-31T00:01:00-23:59",
+            "9999-12-31t23:59:59-01:00"
+          ] do
+        binary = tagged_text(0, text)
+        assert CBOR.decode(binary) == {:ok, %Tag{tag: 0, value: text}, ""}
+        assert CBOR.decode(binary, strict: true) == {:error, {:invalid_tag_content, 0}}
+        assert CBOR.encode(%Tag{tag: 0, value: text}) == <<0xC0, 0x78, byte_size(text)>> <> text
+      end
+    end
+
+    test "decodes a date/time at the ends of the UTC years -9999..9999" do
+      for {text, year} <- [
+            {"9999-12-31T23:59:59Z", 9999},
+            {"9999-12-31T22:59:59-01:00", 9999},
+            {"-9999-01-01T00:00:00Z", -9999},
+            {"-9999-01-01T01:00:00+01:00", -9999}
+          ] do
+        assert {:ok, %DateTime{year: ^year} = datetime, ""} = CBOR.decode(tagged_text(0, text))
+        assert CBOR.decode(CBOR.encode(datetime)) == {:ok, datetime, ""}
+      end
+    end
+
+    # Before OTP 29, URI.new/1 raises a SystemLimitError for such a port.
+    test "returns a result for a URI with a port of many digits" do
+      text = "http://a:" <> String.duplicate("9", 1_300_000)
+      binary = tagged_text(32, text)
+      assert CBOR.decode(binary) == {:ok, %Tag{tag: 32, value: text}, ""}
+      assert CBOR.decode(binary, strict: true) == {:error, {:invalid_tag_content, 32}}
+    end
+
+    @date_times [
+      "2013-03-21T20:04:00Z",
+      "2013-03-21T20:04:00.25+02:00",
+      "2016-12-31T23:59:60Z",
+      "1990-12-31T15:59:60.5-08:00",
+      "9999-12-31T23:59:59-00:01",
+      "9999-12-31T23:59:59.999999999Z",
+      "-9999-01-01T00:00:00+00:01",
+      "0000-01-01T00:00:00+23:59",
+      "-0001-12-31T23:59:59-23:59",
+      "2023-02-29T00:00:00Z",
+      "2024-02-29t24:00:00z",
+      "1985-13-32T23:60:00-24:00",
+      "2013-03-21 20:04:00,123Z"
+    ]
+
+    @uris [
+      "http://www.example.com",
+      "https://user:pass@[2001:db8::1]:65535/a/b?c=d#e",
+      "ipfs://bafy/%C3%BC?x=%zz",
+      "urn:isbn:0451450523",
+      "//host:80//path",
+      "file:///a:b",
+      "mailto:a@b.c",
+      "?#",
+      "http://[::1%25eth0]:99999999999999999999/"
+    ]
+
+    # Text close to the given one: a few of its characters are replaced, removed,
+    # doubled or inserted, or its parts are swapped.
+    defp mutate(text, alphabet) do
+      Enum.reduce(1..:rand.uniform(4), text, fn _, text ->
+        at = :rand.uniform(byte_size(text) + 1) - 1
+        <<before::binary-size(^at), rest::binary>> = text
+        char = Enum.random(alphabet)
+
+        case {:rand.uniform(7), rest} do
+          {1, <<_, rest::binary>>} -> before <> rest
+          {2, rest} -> before <> <<char>> <> rest
+          {3, <<c, rest::binary>>} -> before <> <<c, c>> <> rest
+          {4, rest} -> rest <> before
+          {_, <<_, rest::binary>>} -> before <> <<char>> <> rest
+          {_, ""} -> before <> <<char>>
+        end
+      end)
+    end
+
+    # Half of these are dates that a DateTime has, with a random offset.
+    defp random_date_time do
+      year = Enum.random([-9999, -1, 0, 1, 1972, 2016, 2024, 9998, 9999])
+      {month, day} = Enum.random([{1, 1}, {2, 28}, {2, 29}, {2, 30}, {6, 30}, {12, 31}, {13, 1}])
+      time = Enum.random(["00:00:00", "23:59:59", "23:59:60", "22:59:60", "12:30:15", "24:00:00"])
+      fraction = Enum.random(["", "", ".0", ".5", ",5", ".1234567", "."])
+
+      offset =
+        Enum.random(~w(Z Z z +00:00 -00:00 +00:01 -01:00 +23:59 -23:59 +24:00 +0100) ++ [""])
+
+      separator = Enum.random(["T", "T", "T", "t", " "])
+      sign = if year < 0, do: "-", else: Enum.random(["", "", "", "+"])
+
+      pad = fn number, size -> String.pad_leading("#{abs(number)}", size, "0") end
+
+      "#{sign}#{pad.(year, 4)}-#{pad.(month, 2)}-#{pad.(day, 2)}#{separator}#{time}#{fraction}#{offset}"
+    end
+
+    defp check_tagged_text(number, text) do
+      binary = tagged_text(number, text)
+
+      assert {:ok, value, ""} = CBOR.decode(binary), "decoding #{inspect(text)}"
+
+      case CBOR.decode(binary, strict: true) do
+        {:ok, strict_value, ""} ->
+          assert strict_value === value, "decoding #{inspect(text)} in strict mode"
+
+        {:error, reason} ->
+          assert reason in [{:invalid_tag_content, number}, :invalid_utf8]
+      end
+
+      case value do
+        %DateTime{} -> assert CBOR.decode(CBOR.encode(value)) === {:ok, value, ""}
+        %URI{} -> :ok
+        %Tag{} -> assert value == %Tag{tag: number, value: text}
+      end
+    end
+
+    test "returns a result for each date/time and URI that is close to a real one" do
+      :rand.seed(:exsss, {1, 2, 3})
+      date_alphabet = ~c"0123456789+-:.,TtZz " ++ [0xC3, 0xFF, 0]
+      uri_alphabet = ~c"0123456789abz:/?#[]@%+-._~ \\\"<>^`{|}" ++ [0xC3, 0xBC, 0xFF, 0]
+
+      for _ <- 1..1_000 do
+        check_tagged_text(0, random_date_time())
+        check_tagged_text(0, mutate(random_date_time(), date_alphabet))
+        check_tagged_text(0, mutate(Enum.random(@date_times), date_alphabet))
+        check_tagged_text(32, mutate(Enum.random(@uris), uri_alphabet))
+      end
+
+      for text <- @date_times, do: check_tagged_text(0, text)
+      for text <- @uris, do: check_tagged_text(32, text)
+    end
+
     defp bignum(tag, bytes), do: <<tag, 0x5A, byte_size(bytes)::32, bytes::binary>>
 
     # An integer of about 512 kB and more raises a SystemLimitError.
@@ -330,6 +469,98 @@ defmodule Xander.CBORTest do
       value = :binary.decode_unsigned(bytes)
       assert CBOR.decode(bignum(0xC2, bytes)) == {:ok, value, ""}
       assert CBOR.decode(bignum(0xC3, bytes)) == {:ok, -1 - value, ""}
+    end
+  end
+
+  describe "decode/2 with deeply nested data" do
+    @max_depth 131_072
+
+    # {head of an array, map or tag with one nested item, what follows the item}
+    @nesting [
+      {<<0x81>>, ""},
+      {<<0x9B, 1::64>>, ""},
+      {<<0x9F>>, <<0xFF>>},
+      # The nested item is the value and then the key of a map.
+      {<<0xA1, 0x00>>, ""},
+      {<<0xBF, 0x00>>, <<0xFF>>},
+      {<<0xA1>>, <<0x00>>},
+      {<<0xBF>>, <<0x00, 0xFF>>},
+      {<<0xC6>>, ""},
+      {<<0xD9, 0xD9, 0xF7>>, ""}
+    ]
+
+    defp nest({head, tail}, depth, item),
+      do: :binary.copy(head, depth) <> item <> :binary.copy(tail, depth)
+
+    test "decodes arrays, maps and tags that are nested up to the limit" do
+      for nesting <- @nesting, opts <- [[], [strict: true]] do
+        assert {:ok, _value, <<7>>} = CBOR.decode(nest(nesting, @max_depth, <<0>>) <> <<7>>, opts)
+      end
+
+      # A string is not a level, and an empty array or map is one.
+      nesting = hd(@nesting)
+      assert {:ok, _value, ""} = CBOR.decode(nest(nesting, @max_depth, hex("5f 41 00 ff")))
+      assert {:ok, _value, ""} = CBOR.decode(nest(nesting, @max_depth - 1, <<0x80>>))
+      assert {:error, :nesting_too_deep} = CBOR.decode(nest(nesting, @max_depth, <<0x80>>))
+      assert {:error, :nesting_too_deep} = CBOR.decode(nest(nesting, @max_depth, <<0xBF, 0xFF>>))
+    end
+
+    test "returns an error for arrays, maps and tags that are nested more" do
+      for nesting <- @nesting, opts <- [[], [strict: true]] do
+        assert CBOR.decode(nest(nesting, @max_depth + 1, <<0>>), opts) ==
+                 {:error, :nesting_too_deep}
+      end
+    end
+
+    test "counts arrays, maps and tags together" do
+      heads = Enum.map_join(@nesting, fn {head, _tail} -> head end)
+      levels = length(@nesting)
+      nested = :binary.copy(heads, div(@max_depth, levels) + 1)
+
+      assert CBOR.decode(nested <> <<0x80>>) == {:error, :nesting_too_deep}
+
+      shallow = :binary.copy(heads, div(@max_depth, levels))
+      assert CBOR.decode(shallow) == {:error, :unexpected_end_of_input}
+    end
+
+    test "returns an error for a lot of nesting without reading all of it" do
+      for byte <- [0x81, 0x9F, 0xC6] do
+        assert CBOR.decode(:binary.copy(<<byte>>, 5_000_000)) == {:error, :nesting_too_deep}
+      end
+    end
+
+    test "does not count items that are next to each other" do
+      nested = nest(hd(@nesting), @max_depth - 1, <<0>>)
+      assert {:ok, [_, _, _], ""} = CBOR.decode(<<0x83>> <> nested <> nested <> nested)
+      assert {:ok, map, ""} = CBOR.decode(<<0xA1>> <> nested <> nested)
+      assert map_size(map) == 1
+
+      # More items than the limit, at the same level.
+      assert {:ok, list, ""} =
+               CBOR.decode(<<0x9A, 200_000::32>> <> :binary.copy(<<0x80>>, 200_000))
+
+      assert length(list) == 200_000
+    end
+
+    test "input that is cut short below the limit needs more input" do
+      for nesting <- @nesting, opts <- [[], [strict: true]] do
+        binary = nest(nesting, 100, <<0x42, 0, 0>>)
+
+        for size <- 0..(byte_size(binary) - 1) do
+          assert CBOR.decode(binary_part(binary, 0, size), opts) ==
+                   {:error, :unexpected_end_of_input}
+        end
+      end
+
+      for {head, _tail} = nesting <- @nesting do
+        binary = nest(nesting, @max_depth, <<0x42, 0, 0>>)
+        heads = byte_size(head) * @max_depth
+
+        for size <- (heads - 3)..(heads + 2) do
+          assert CBOR.decode(binary_part(binary, 0, size)) ==
+                   {:error, :unexpected_end_of_input}
+        end
+      end
     end
   end
 
@@ -492,6 +723,191 @@ defmodule Xander.CBORTest do
       end
     end
 
+    test "rejects bignums where a tag needs an integer of major type 0 or 1 when strict" do
+      cases = [
+        {"c1 c2 41 01", 1, 1},
+        {"c1 c3 41 01", 1, -2},
+        {"c1 d802 41 01", 1, 1},
+        {"d801 c2 41 01", 1, 1},
+        {"c1 c2 5f 41 01 ff", 1, 1},
+        {"c4 82 c2 41 01 02", 4, [1, 2]},
+        {"c5 82 c3 41 01 02", 5, [-2, 2]},
+        {"c4 9802 c2 41 01 02", 4, [1, 2]},
+        {"c4 990002 c2 41 01 02", 4, [1, 2]},
+        {"c5 9a00000002 c2 41 01 02", 5, [1, 2]},
+        {"c5 9b0000000000000002 c2 41 01 02", 5, [1, 2]},
+        {"c4 9f c2 41 01 02 ff", 4, [1, 2]},
+        {"c5 9f db0000000000000002 41 01 02 ff", 5, [1, 2]},
+        {"c4 82 c2 41 01 c2 41 02", 4, [1, 2]}
+      ]
+
+      for {encoded, number, content} <- cases, {prefix, suffix} <- [{"", ""}, {"9f", "ff"}] do
+        binary = hex(prefix <> encoded <> suffix)
+        tag = %Tag{tag: number, value: content}
+        expected = if prefix == "", do: tag, else: [tag]
+
+        assert CBOR.decode(binary) == {:ok, expected, ""}, "decoding #{encoded}"
+
+        assert CBOR.decode(binary, strict: true) == {:error, {:invalid_tag_content, number}},
+               "decoding #{encoded} in strict mode"
+      end
+
+      # Content that is not well-formed is still reported as such.
+      assert CBOR.decode(hex("c1 c2 41"), strict: true) == {:error, :unexpected_end_of_input}
+
+      assert CBOR.decode(hex("c4 82 c2 41 01"), strict: true) ==
+               {:error, :unexpected_end_of_input}
+
+      assert CBOR.decode(hex("c4 80 c2 41 01"), strict: true) ==
+               {:error, {:invalid_tag_content, 4}}
+    end
+
+    test "accepts bignum mantissas and any array head in tags 4 and 5 when strict" do
+      cases = [
+        {"c4 82 21 c2 41 01", 4, [-2, 1]},
+        {"c5 82 1b0000000000000001 c3 41 01", 5, [1, -2]},
+        {"c4 9802 3800 02", 4, [-1, 2]},
+        {"c4 990002 01 02", 4, [1, 2]},
+        {"c5 9a00000002 01 02", 5, [1, 2]},
+        {"c5 9b0000000000000002 01 c2 41 02", 5, [1, 2]},
+        {"c4 9f 01 02 ff", 4, [1, 2]},
+        {"c5 9f 01 c2 41 02 ff", 5, [1, 2]},
+        {"c1 00", 1, 0},
+        {"c1 20", 1, -1},
+        {"c1 3bffffffffffffffff", 1, -18_446_744_073_709_551_616},
+        {"c1 f93e00", 1, 1.5},
+        {"c1 f97e00", 1, @nan}
+      ]
+
+      for {encoded, number, content} <- cases do
+        expected = {:ok, %Tag{tag: number, value: content}, ""}
+        assert CBOR.decode(hex(encoded)) === expected, "decoding #{encoded}"
+        assert CBOR.decode(hex(encoded), strict: true) === expected, "decoding #{encoded}"
+      end
+    end
+
+    test "accepts RFC 3339 date/time strings that have a DateTime when strict" do
+      cases = [
+        {"2013-03-21T20:04:00Z", ~U[2013-03-21 20:04:00Z]},
+        {"1985-04-12T23:20:50.52Z", ~U[1985-04-12 23:20:50.52Z]},
+        {"1996-12-19T16:39:57-08:00", ~U[1996-12-20 00:39:57Z]},
+        {"1937-01-01T12:00:27.87+00:20", ~U[1937-01-01 11:40:27.87Z]},
+        {"2013-03-21T20:04:00.123456789Z", ~U[2013-03-21 20:04:00.123456Z]},
+        {"2024-02-29T00:00:00+23:59", ~U[2024-02-28 00:01:00Z]},
+        {"0000-01-01T00:00:00Z", ~U[0000-01-01 00:00:00Z]},
+        {"0000-01-01T00:00:00+01:00", ~U[-0001-12-31 23:00:00Z]},
+        {"9999-12-31T23:59:59Z", ~U[9999-12-31 23:59:59Z]}
+      ]
+
+      for {text, datetime} <- cases, opts <- [[], [strict: true]] do
+        binary = tagged_text(0, text)
+        assert CBOR.decode(binary, opts) === {:ok, datetime, ""}, "decoding #{text}"
+      end
+    end
+
+    test "accepts RFC 3339 date/time strings that have no DateTime when strict" do
+      for text <- [
+            # leap seconds
+            "2016-12-31T23:59:60Z",
+            "1990-12-31T23:59:60Z",
+            "1990-12-31T15:59:60-08:00",
+            "2017-01-01T05:29:60.25+05:30",
+            "2015-06-30T23:59:60Z",
+            "2015-07-01T08:59:60+09:00",
+            # lowercase
+            "2013-03-21t20:04:00Z",
+            "2013-03-21T20:04:00z",
+            "2013-03-21t20:04:00.5z",
+            "2016-12-31t23:59:60z",
+            # unknown local offset
+            "2013-03-21T20:04:00-00:00"
+          ],
+          opts <- [[], [strict: true]] do
+        assert CBOR.decode(tagged_text(0, text), opts) == {:ok, %Tag{tag: 0, value: text}, ""},
+               "decoding #{text}"
+      end
+    end
+
+    test "rejects date/time strings that are not valid in RFC 3339 when strict" do
+      for text <- [
+            "",
+            "2013-03-21",
+            "2013-03-21T",
+            "20:04:00Z",
+            # separator, fraction, sign, offset
+            "2013-03-21 20:04:00Z",
+            "2013-03-21_20:04:00Z",
+            "2013-03-21T20:04:00,5Z",
+            "2013-03-21T20:04:00.Z",
+            "2013-03-21T20:04:00.5.5Z",
+            "+2013-03-21T20:04:00Z",
+            "-2013-03-21T20:04:00Z",
+            "-0000-01-01T00:00:00Z",
+            "2013-03-21T20:04:00",
+            "2013-03-21T20:04:00.5",
+            "2013-03-21T20:04:00+01",
+            "2013-03-21T20:04:00+0100",
+            "2013-03-21T20:04:00+01:00:00",
+            "2013-03-21T20:04:00+24:00",
+            "2013-03-21T20:04:00+00:60",
+            "2013-03-21T20:04:00+1 :00",
+            "2013-03-21T20:04:00+-1:00",
+            "2013-03-21T20:04:00-00:+0",
+            "2013-03-21t20:04:00-+1:00",
+            "2013-03-21T20:04:00ZZ",
+            "2013-03-21T20:04:00Z ",
+            " 2013-03-21T20:04:00Z",
+            # format
+            "20130321T200400Z",
+            "2013-3-21T20:04:00Z",
+            "12013-03-21T20:04:00Z",
+            "013-03-21T20:04:00Z",
+            "2013-03-21T20:04Z",
+            "2013-W12-4T20:04:00Z",
+            "2013/03/21T20:04:00Z",
+            "２013-03-21T20:04:00Z",
+            # ranges
+            "2013-00-21T20:04:00Z",
+            "2013-13-21T20:04:00Z",
+            "2013-03-00T20:04:00Z",
+            "2013-02-30T20:04:00Z",
+            "2013-02-29t20:04:00z",
+            "1900-02-29T20:04:00Z",
+            "2013-04-31t20:04:00z",
+            "2013-03-21T24:00:00Z",
+            "2013-03-21t20:60:00z",
+            "2013-03-21T20:04:61Z",
+            "2013-03-21T20:04:99z",
+            # second 60 where there is no leap second
+            "2013-03-21T20:04:60Z",
+            "2013-03-21T23:59:60Z",
+            "2016-12-31T23:58:60Z",
+            "2016-12-31T22:59:60Z",
+            "2016-12-31T23:59:60+01:00",
+            "2016-12-30T23:59:60Z",
+            "2015-06-31T23:59:60Z",
+            "2016-13-31T23:59:60Z",
+            "2016-12-31T23:59:60",
+            "2016-12-31 23:59:60Z"
+          ] do
+        assert CBOR.decode(tagged_text(0, text), strict: true) ==
+                 {:error, {:invalid_tag_content, 0}},
+               "decoding #{text}"
+      end
+    end
+
+    test "decodes date/time strings that are not valid in RFC 3339 unless strict" do
+      for {text, datetime} <- [
+            {"2013-03-21 20:04:00Z", ~U[2013-03-21 20:04:00Z]},
+            {"2013-03-21T20:04:00,5Z", ~U[2013-03-21 20:04:00.5Z]},
+            {"+2013-03-21T20:04:00Z", ~U[2013-03-21 20:04:00Z]},
+            {"-2013-03-21T20:04:00Z", ~U[-2013-03-21 20:04:00Z]},
+            {"2013-03-21T20:04:00+0100", ~U[2013-03-21 19:04:00Z]}
+          ] do
+        assert CBOR.decode(tagged_text(0, text)) === {:ok, datetime, ""}
+      end
+    end
+
     test "decodes date/time strings with an offset as UTC" do
       # 0("2013-03-21T22:04:00+02:00")
       binary = <<0xC0, 0x78, 25>> <> "2013-03-21T22:04:00+02:00"
@@ -624,10 +1040,133 @@ defmodule Xander.CBORTest do
                ])
     end
 
-    test "raises when deterministic map keys encode to the same bytes" do
-      assert_raise ArgumentError, ~r/more than one key/, fn ->
-        CBOR.encode(%{:a => 1, "a" => 2}, deterministic: true)
+    test "raises when map keys encode to the same bytes" do
+      maps = [
+        %{:a => 1, "a" => 2},
+        %{1 => 0, :a => 1, "b" => 2, "a" => 2},
+        %{[1] => 1, {1} => 2},
+        %{{:a} => 1, ["a"] => 2},
+        %{%{a: 1} => 1, %{"a" => 1} => 2},
+        %{0x1_0000_0000_0000_0000 => 1, %Tag{tag: 2, value: bytes(<<1, 0::64>>)} => 2},
+        %{false => 1, %Tag{tag: :simple, value: 20} => 2},
+        %{%Tag{tag: :simple, value: 22} => 1, nil => 2, 1 => 1},
+        %{
+          ~U[2013-03-21 20:04:00Z] => 1,
+          %Tag{tag: 0, value: "2013-03-21T20:04:00Z"} => 2
+        },
+        %{URI.new!("http://a") => 1, %Tag{tag: 32, value: "http://a"} => 2},
+        %{%Tag{tag: 258, value: [:a]} => 1, %Tag{tag: 258, value: ["a"]} => 2},
+        Map.merge(Map.new(1..100, &{&1, &1}), %{:a => 1, "a" => 2})
+      ]
+
+      for map <- maps,
+          value <- [map, [map], %{"x" => map}, %{map => 1}, %Tag{tag: 121, value: {map}}],
+          opts <- [[], [deterministic: true], [deterministic: :length_first]] do
+        assert_raise ArgumentError, ~r/more than one key/, fn -> CBOR.encode(value, opts) end
       end
+    end
+
+    # The order of the keys of a map with more than 32 entries depends on their hashes.
+    test "raises when keys of a large map encode to the same bytes, whatever their order" do
+      for n <- 1..50 do
+        integers = Map.new(1..40, &{&1 + n, 0})
+
+        for keys <- [
+              [:"key#{n}", "key#{n}"],
+              [false, %Tag{tag: :simple, value: 20}],
+              [true, %Tag{tag: :simple, value: 21}],
+              [nil, %Tag{tag: :simple, value: 22}],
+              [[n], {n}]
+            ] do
+          map = Map.merge(integers, Map.new(keys, &{&1, 0}))
+          assert_raise ArgumentError, ~r/more than one key/, fn -> CBOR.encode(map) end
+          assert map |> Map.delete(hd(keys)) |> CBOR.encode() |> is_binary()
+        end
+      end
+    end
+
+    test "encodes maps with keys of several types that encode to different bytes" do
+      maps = [
+        %{:a => 1, "b" => 2},
+        %{:a => 1, "b" => 2, bytes("a") => 3},
+        %{[1] => 1, {2} => 2, [1, 2] => 3},
+        %{1 => 1, 1.0 => 2, "1" => 3, bytes("1") => 4},
+        %{nil => 1, "nil" => 2},
+        %{0x1_0000_0000_0000_0000 => 1, 0x1_0000_0000_0000_0001 => 2, -1 => 3},
+        %{{:a} => 1, :a => 2}
+      ]
+
+      for map <- maps do
+        expected =
+          for {key, value} <- Enum.to_list(map), into: <<0xA0 + map_size(map)>> do
+            CBOR.encode(key) <> CBOR.encode(value)
+          end
+
+        assert CBOR.encode(map) == expected
+        assert {:ok, decoded, ""} = CBOR.decode(expected, strict: true)
+        assert map_size(decoded) == map_size(map)
+      end
+    end
+
+    test "raises for text that is not valid UTF-8" do
+      for text <- [<<0xFF>>, "a" <> <<0xC3>>, <<0xC0, 0xAE>>, <<0xED, 0xA0, 0x80>>],
+          value <- [
+            text,
+            [text],
+            {1, text},
+            %{text => 1},
+            %{1 => text},
+            %Tag{tag: 0, value: text},
+            %Tag{tag: 121, value: [text]},
+            %URI{path: text}
+          ],
+          opts <- [[], [deterministic: true], [deterministic: :length_first]] do
+        assert_raise ArgumentError, ~r/not valid UTF-8/, fn -> CBOR.encode(value, opts) end
+      end
+    end
+
+    test "does not check the UTF-8 of byte strings" do
+      assert CBOR.encode(bytes(<<0xFF>>)) == hex("41ff")
+      assert CBOR.encode(%{bytes(<<0xFF>>) => bytes(<<0xC3>>)}) == hex("a1 41ff 41c3")
+    end
+
+    test "encodes valid UTF-8 in text strings and atoms" do
+      assert CBOR.encode("ü") == hex("62 c3bc")
+      assert CBOR.encode(:ü) == hex("62 c3bc")
+      assert CBOR.encode(:erlang.binary_to_atom(<<0xFC>>, :latin1)) == hex("62 c3bc")
+      assert CBOR.encode(<<0>>) == hex("61 00")
+    end
+
+    test "raises for date/times with a year outside of -9999..9999" do
+      for year <- [10_000, 123_456, -10_000, -123_456], value <- [:utc, :offset] do
+        datetime = %{~U[2013-03-21 20:04:00Z] | year: year}
+
+        datetime =
+          if value == :utc,
+            do: datetime,
+            else: %{datetime | utc_offset: 3600, zone_abbr: "CET", time_zone: "Europe/Paris"}
+
+        assert_raise ArgumentError, ~r/its year is not in/, fn -> CBOR.encode(datetime) end
+        assert_raise ArgumentError, fn -> CBOR.encode([%{1 => datetime}], deterministic: true) end
+      end
+    end
+
+    test "encodes date/times with each year that decode/2 returns" do
+      for {text, size} <- [
+            {"0000-01-01T00:00:00Z", 0x74},
+            {"9999-12-31T23:59:59Z", 0x74},
+            {"-0001-12-31T23:00:00Z", 0x75},
+            {"-9999-01-01T00:00:00Z", 0x75}
+          ] do
+        binary = <<0xC0, size>> <> text
+        assert {:ok, %DateTime{} = datetime, ""} = CBOR.decode(binary)
+        assert CBOR.encode(datetime) == binary
+      end
+
+      # Also what strict mode returns.
+      binary = <<0xC0, 0x78, 25>> <> "0000-01-01T00:00:00+01:00"
+      assert {:ok, datetime, ""} = CBOR.decode(binary, strict: true)
+      assert CBOR.encode(datetime) == <<0xC0, 0x75>> <> "-0001-12-31T23:00:00Z"
     end
 
     test "raises for terms that have no CBOR representation" do

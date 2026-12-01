@@ -22,6 +22,11 @@ defmodule Xander.ChainSync do
   # remote node while catching up. It is off by default.
   @default_max_in_flight 1
 
+  # The largest message of the node that is accepted, in bytes: 1 MiB. The
+  # Constitution of Cardano limits the body and the header of a block to 127,880
+  # bytes, so this is about 8 times the largest block.
+  @default_max_message_size 1_048_576
+
   @doc """
   Invoked when a new block is emitted. This callback is required.
 
@@ -111,7 +116,7 @@ defmodule Xander.ChainSync do
     :transport,
     :socket,
     :network,
-    buffer: MessageBuffer.new(),
+    buffer: MessageBuffer.new(@default_max_message_size),
     # Points of the last blocks passed to the client, newest first. The
     # oldest one is the point that syncing started from, until enough blocks
     # follow it.
@@ -125,6 +130,7 @@ defmodule Xander.ChainSync do
     # msgRequestNext sent that the node has not replied to yet.
     in_flight: 0,
     max_in_flight: @default_max_in_flight,
+    max_message_size: @default_max_message_size,
     # Why msgRequestNext could not be sent. The process first handles the
     # complete messages that are in the buffer, and then connects again.
     send_error: nil,
@@ -173,6 +179,19 @@ defmodule Xander.ChainSync do
       A higher value can speed up syncing from a remote node. For each value,
       the process handles the system messages and calls that are in its
       mailbox before it handles the next reply.
+    * `:max_message_size` - the size in bytes of the largest message (for example
+      a block) that is accepted from the node after the handshake, or
+      `:infinity`. Defaults to #{@default_max_message_size} (1 MiB). A message of more bytes is not
+      passed to the client, and the process stops with
+      `{:invalid_message, :message_too_large}`.
+
+      The Constitution of Cardano limits the body and the header of a block to
+      127,880 bytes together, so the default is larger than each block of a public
+      network. A private network with larger blocks needs a higher value.
+
+      This is not a hard limit on memory. While a message is decoded, the memory
+      can reach several hundred times the size of a message that was made to use
+      much memory.
 
   The remaining options are the initial state of the client module.
 
@@ -211,6 +230,10 @@ defmodule Xander.ChainSync do
     {port, opts} = Keyword.pop(opts, :port)
     {type, opts} = Keyword.pop(opts, :type)
     {max_in_flight, opts} = Keyword.pop(opts, :max_in_flight, @default_max_in_flight)
+
+    {max_message_size, opts} =
+      Keyword.pop(opts, :max_message_size, @default_max_message_size)
+
     # After removing all the options, the remaining options are the initial state
     # optionally given by the client of this module
     {sync_from, state} = Keyword.pop(opts, :sync_from, nil)
@@ -224,6 +247,7 @@ defmodule Xander.ChainSync do
       network: network,
       socket: nil,
       max_in_flight: max_in_flight,
+      max_message_size: max_message_size,
       state: state
     }
 
@@ -258,6 +282,15 @@ defmodule Xander.ChainSync do
 
       not (is_integer(max_in_flight) and max_in_flight > 0) ->
         Logger.error("max_in_flight must be a positive integer, got: #{inspect(max_in_flight)}")
+        :ignore
+
+      not (max_message_size == :infinity or
+               (is_integer(max_message_size) and max_message_size > 0)) ->
+        Logger.error(
+          "max_message_size must be a positive integer or :infinity, got: " <>
+            inspect(max_message_size)
+        )
+
         :ignore
 
       match?({:points, _}, sync_from) ->
@@ -359,7 +392,7 @@ defmodule Xander.ChainSync do
     case Transport.connect(transport, @connect_timeout) do
       {:ok, socket} ->
         Logger.debug("Connected")
-        data = %__MODULE__{data | socket: socket, buffer: MessageBuffer.new()}
+        data = %__MODULE__{data | socket: socket, buffer: new_buffer(data)}
         actions = [{:next_event, :internal, :establish}]
         {:next_state, :connected, data, actions}
 
@@ -444,6 +477,9 @@ defmodule Xander.ChainSync do
 
       {:error, :intersection_not_found} when resuming? ->
         resume_points_not_found(data)
+
+      {:error, {:invalid_message, :message_too_large} = error} ->
+        transition({:error, error, data})
 
       {:error, reason} ->
         Logger.error("Find intersection failed: #{inspect(reason)}")
@@ -533,10 +569,15 @@ defmodule Xander.ChainSync do
   defp find_intersection(%__MODULE__{transport: transport, socket: socket} = data) do
     if RecentPoints.empty?(data.recent_points) do
       with {:ok, %IntersectionTarget{} = target} <-
-             Intersection.find_target(transport, socket, data.sync_from, data.network),
+             Intersection.find_target(
+               transport,
+               socket,
+               data.sync_from,
+               data.network,
+               data.max_message_size
+             ),
            point = target_point(target),
-           {:ok, intersect} <-
-             Intersection.find_intersection(transport, socket, [wire_point(point)]) do
+           {:ok, intersect} <- intersect(data, [point]) do
         {:ok, intersect, %__MODULE__{data | recent_points: RecentPoints.new([point])}}
       end
     else
@@ -544,11 +585,18 @@ defmodule Xander.ChainSync do
 
       Logger.debug("Resuming chain sync from #{inspect(RecentPoints.newest(data.recent_points))}")
 
-      with {:ok, intersect} <-
-             Intersection.find_intersection(transport, socket, Enum.map(points, &wire_point/1)) do
-        {:ok, intersect, data}
-      end
+      with {:ok, intersect} <- intersect(data, points), do: {:ok, intersect, data}
     end
+  end
+
+  defp intersect(%__MODULE__{transport: transport, socket: socket} = data, points) do
+    Intersection.find_intersection_before(
+      transport,
+      socket,
+      Enum.map(points, &wire_point/1),
+      Intersection.deadline(),
+      data.max_message_size
+    )
   end
 
   # Before the first event, the recent points can be far apart or of several
@@ -572,7 +620,7 @@ defmodule Xander.ChainSync do
   defp start_sync({:ok, %__MODULE__{} = data}) do
     Logger.debug("starting chainsync")
 
-    %__MODULE__{data | in_flight: 0, intersecting?: true, buffer: MessageBuffer.new()}
+    %__MODULE__{data | in_flight: 0, intersecting?: true, buffer: new_buffer(data)}
     |> request_next()
     |> transition()
   end
@@ -769,7 +817,11 @@ defmodule Xander.ChainSync do
   # the process stops.
   defp transition({:error, {reason, _details} = error, %__MODULE__{} = data})
        when reason in [:invalid_message, :unexpected_message] do
-    Logger.error("Stopping chain sync, could not handle message: #{inspect(error)}")
+    Logger.error(
+      "Stopping chain sync, could not handle message: #{inspect(error)}" <>
+        size_limit(error, data)
+    )
+
     _ = Transport.close(data.transport, data.socket)
     {:stop, error, %__MODULE__{data | socket: nil}}
   end
@@ -781,6 +833,11 @@ defmodule Xander.ChainSync do
     Logger.error("Chain sync failed: #{inspect(reason)}")
     disconnect_and_retry(data)
   end
+
+  defp size_limit({:invalid_message, :message_too_large}, data),
+    do: ". The limit set by :max_message_size is #{data.max_message_size} bytes"
+
+  defp size_limit(_error, _data), do: ""
 
   # A part of a message that never becomes complete can be of a connection that
   # is half open, or of a node that sends a wrong length. The named timeout is
@@ -819,12 +876,14 @@ defmodule Xander.ChainSync do
     %__MODULE__{
       data
       | socket: nil,
-        buffer: MessageBuffer.new(),
+        buffer: new_buffer(data),
         in_flight: 0,
         send_error: nil,
         partial_message_ref: nil
     }
   end
+
+  defp new_buffer(%__MODULE__{max_message_size: max_size}), do: MessageBuffer.new(max_size)
 
   defp retry_connect_action, do: {:state_timeout, @retry_connect_interval, :retry_connect}
 

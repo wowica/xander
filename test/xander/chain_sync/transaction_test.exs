@@ -1,6 +1,7 @@
 defmodule Xander.ChainSync.TransactionTest do
   use ExUnit.Case, async: true
 
+  alias Xander.CBOR
   alias Xander.ChainSync.Transaction
   alias Xander.ChainSync.Transaction.{Input, Output}
 

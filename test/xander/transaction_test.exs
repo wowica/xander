@@ -3,6 +3,7 @@ defmodule Xander.TransactionTest do
 
   import ExUnit.CaptureLog
 
+  alias Xander.CBOR
   alias Xander.MessageBuffer
   alias Xander.Transaction
   alias Xander.Transport

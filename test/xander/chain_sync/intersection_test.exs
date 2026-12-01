@@ -4,6 +4,7 @@ defmodule Xander.ChainSync.IntersectionTest do
 
   import ExUnit.CaptureLog
 
+  alias Xander.CBOR
   alias Xander.ChainSync.Intersection
   alias Xander.ChainSync.Ledger
   alias Xander.ChainSync.Ledger.IntersectionTarget
@@ -626,6 +627,126 @@ defmodule Xander.ChainSync.IntersectionTest do
 
       assert {:error, :closed} =
                Intersection.find_intersection(transport, make_ref(), [{1, <<1::256>>}])
+    end
+  end
+
+  describe "the limit on the size of a reply" do
+    @too_large {:error, {:invalid_message, :message_too_large}}
+
+    defp found_reply(slot, bytes),
+      do: segment([5, [slot, bytes_tag(bytes)], [[200, bytes_tag(<<2::256>>)], 10]])
+
+    defp not_found_reply, do: segment([6, [[200, bytes_tag(<<2::256>>)], 10]])
+    defp bytes_tag(bytes), do: %CBOR.Tag{tag: :bytes, value: bytes}
+    defp payload_size(reply), do: byte_size(reply) - 8
+
+    defp chunked(reply, read_size) do
+      chunks = for <<chunk::binary-size(^read_size) <- reply>>, do: chunk
+      rest = rem(byte_size(reply), read_size)
+      chunks ++ [binary_part(reply, byte_size(reply), -rest)]
+    end
+
+    defp with_reply(reply, read_size, fun) do
+      Process.put(:chunks, chunked(reply, read_size))
+      fun.(%Transport{test_transport() | client: ChunkedClient})
+    end
+
+    test "is for the reply with the tip" do
+      reply = not_found_reply()
+      size = payload_size(reply)
+
+      for read_size <- [1, 9, 1_000] do
+        find = fn limit ->
+          with_reply(reply, read_size, fn transport ->
+            Intersection.find_target(transport, make_ref(), nil, :mainnet, limit)
+          end)
+        end
+
+        for limit <- [size, size + 1, :infinity] do
+          assert {:ok, %IntersectionTarget{slot: 200}} = find.(limit)
+        end
+
+        assert find.(size - 1) == @too_large
+      end
+    end
+
+    test "is for the reply to msgFindIntersect" do
+      {slot, bytes} = point = {100, <<1::256>>}
+      reply = found_reply(slot, bytes)
+      size = payload_size(reply)
+
+      for read_size <- [1, 9, 1_000] do
+        find = fn limit ->
+          with_reply(reply, read_size, fn transport ->
+            deadline = Intersection.deadline()
+
+            Intersection.find_intersection_before(
+              transport,
+              make_ref(),
+              [point],
+              deadline,
+              limit
+            )
+          end)
+        end
+
+        for limit <- [size, size + 1, :infinity] do
+          assert {:ok, %{point: %{slot_number: ^slot}}} = find.(limit)
+        end
+
+        assert find.(size - 1) == @too_large
+      end
+    end
+
+    test "is not set by the functions without the argument" do
+      {slot, bytes} = point = {100, <<1::256>>}
+
+      assert {:ok, %IntersectionTarget{slot: 100}} =
+               with_reply(large_reply([6]), 2_000_000, fn transport ->
+                 Intersection.find_target(transport, make_ref(), nil)
+               end)
+
+      # find_intersection/3 and /4 use this function.
+      assert {:ok, %{point: %{slot_number: ^slot}}} =
+               with_reply(large_reply([5, [slot, bytes_tag(bytes)]]), 2_000_000, fn transport ->
+                 deadline = Intersection.deadline()
+                 Intersection.find_intersection_before(transport, make_ref(), [point], deadline)
+               end)
+    end
+
+    # A valid reply of more than 1 MiB, in several segments. The hash of the tip is an
+    # indefinite-length byte string that has empty chunks.
+    defp large_reply(items) do
+      items = Enum.map_join(items, &CBOR.encode/1)
+      hash = <<0x5F, :binary.copy(<<0x40>>, 1_100_000)::binary, 0x58, 32, 1::256, 0xFF>>
+      payload = <<0x9F, items::binary, 0x82, 0x82, 0x18, 100, hash::binary, 10, 0xFF>>
+
+      payload
+      |> chunked(60_000)
+      |> Enum.map_join(&<<0::32, 0, 5, byte_size(&1)::16, &1::binary>>)
+    end
+
+    test "does not change the deadline" do
+      now = System.monotonic_time(:millisecond)
+      assert (Intersection.deadline() - now) in 10_000..15_000
+    end
+
+    test "does not change the other errors" do
+      for reply <- [segment([99]), segment([1])] do
+        capture_log(fn ->
+          assert with_reply(reply, 1_000, fn transport ->
+                   Intersection.find_target(transport, make_ref(), nil, :mainnet, 1_000)
+                 end) == {:error, :error_finding_initial_intersection}
+        end)
+      end
+
+      capture_log(fn ->
+        Process.put(:chunks, [])
+        transport = %Transport{test_transport() | client: ChunkedClient}
+
+        assert Intersection.find_target(transport, make_ref(), nil, :mainnet, 1_000) ==
+                 {:error, :error_finding_initial_intersection}
+      end)
     end
   end
 end

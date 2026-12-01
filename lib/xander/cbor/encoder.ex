@@ -54,7 +54,7 @@ defmodule Xander.CBOR.Encoder do
 
   # RFC 8949 §3.4.1 and §3.4.5.3
   defp item(%DateTime{} = datetime, _order),
-    do: [head(6, 0), text_string(DateTime.to_iso8601(datetime))]
+    do: [head(6, 0), text_string(date_time(datetime))]
 
   defp item(%URI{} = uri, _order), do: [head(6, 32), text_string(URI.to_string(uri))]
 
@@ -79,13 +79,37 @@ defmodule Xander.CBOR.Encoder do
 
   defp tag(tag, _order), do: raise(ArgumentError, "cannot encode #{inspect(tag)} as CBOR")
 
+  # RFC 3339 §5.6 has years 0000 to 9999. The negative years are not valid there,
+  # but text with them is decoded to a DateTime unless in strict mode, so they are
+  # encoded too. Other years would not be decoded to a DateTime again.
+  defp date_time(datetime) do
+    case DateTime.to_iso8601(datetime) do
+      <<_year::binary-size(4), ?-, _::binary>> = text ->
+        text
+
+      <<?-, _year::binary-size(4), ?-, _::binary>> = text ->
+        text
+
+      text ->
+        raise ArgumentError, "cannot encode #{text} as CBOR, its year is not in -9999..9999"
+    end
+  end
+
   # Without a deterministic key order, entries are emitted in the order the
   # map is enumerated.
   defp map(map, :as_is) do
-    [
-      head(5, map_size(map))
-      | Enum.map(map, fn {key, value} -> [item(key, :as_is), item(value, :as_is)] end)
-    ]
+    entries = Enum.map(map, fn {key, value} -> [item(key, :as_is), item(value, :as_is)] end)
+
+    if map_size(map) > 1 and may_collide?(Map.keys(map), nil) do
+      keys = Enum.map(entries, fn [key, _value] -> IO.iodata_to_binary(key) end)
+
+      # The keys are only sorted to find the duplicate one.
+      if map_size(Map.from_keys(keys, nil)) != map_size(map) do
+        keys |> Enum.sort() |> Enum.map(&{&1, nil}) |> reject_duplicate_keys!()
+      end
+    end
+
+    [head(5, map_size(map)) | entries]
   end
 
   # RFC 8949 §4.2.1 (bytewise) and §4.2.3 (length-first) map key ordering.
@@ -103,6 +127,30 @@ defmodule Xander.CBOR.Encoder do
   defp sort_key({encoded_key, _value}, :bytewise), do: encoded_key
   defp sort_key({encoded_key, _value}, :length_first), do: {byte_size(encoded_key), encoded_key}
 
+  # Whether distinct keys might encode to the same bytes. This is a cheap check
+  # that avoids comparing the encoded keys of most maps. It has no false negatives:
+  # nothing else is encoded like a 64-bit integer, a float or a byte string, and
+  # distinct texts, or distinct atoms, always have distinct encodings. `seen` is the
+  # kind of the other keys so far.
+  defp may_collide?([key | keys], seen)
+       when is_integer(key) and key >= -@max_argument - 1 and key <= @max_argument,
+       do: may_collide?(keys, seen)
+
+  defp may_collide?([key | keys], seen) when is_float(key), do: may_collide?(keys, seen)
+  defp may_collide?([%Tag{tag: :bytes} | keys], seen), do: may_collide?(keys, seen)
+
+  defp may_collide?([key | keys], seen) when is_binary(key) and seen in [nil, :text],
+    do: may_collide?(keys, :text)
+
+  defp may_collide?([key | keys], seen) when is_atom(key) and seen in [nil, :atom],
+    do: may_collide?(keys, :atom)
+
+  defp may_collide?([key | keys], nil) when not is_binary(key) and not is_atom(key),
+    do: may_collide?(keys, :other)
+
+  defp may_collide?([_key | _keys], _seen), do: true
+  defp may_collide?([], _seen), do: false
+
   # Distinct Elixir terms may encode to the same CBOR, e.g. :a and "a".
   defp reject_duplicate_keys!([{key, _}, {key, _} | _rest]),
     do: raise(ArgumentError, "map has more than one key encoded as 0x#{Base.encode16(key)}")
@@ -111,7 +159,15 @@ defmodule Xander.CBOR.Encoder do
   defp reject_duplicate_keys!([]), do: :ok
 
   defp byte_string(bytes), do: [head(2, byte_size(bytes)), bytes]
-  defp text_string(text), do: [head(3, byte_size(text)), text]
+
+  defp text_string(text) do
+    if String.valid?(text, :fast_ascii) do
+      [head(3, byte_size(text)), text]
+    else
+      raise ArgumentError,
+            "cannot encode #{inspect(text)} as a CBOR text string, it is not valid UTF-8"
+    end
+  end
 
   # Preferred serialization: the shortest argument that holds the value.
   defp head(mt, value) when value < 24, do: <<mt::3, value::5>>
