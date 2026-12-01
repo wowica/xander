@@ -71,11 +71,17 @@ defmodule Xander.Transport do
   @doc """
   Connects to the Cardano node using the transport configuration.
 
+  Waits at most `timeout` milliseconds for the connection, which includes the
+  TLS handshake of SSL connections. There is no limit by default.
+
   Returns `{:ok, socket}` on success or `{:error, reason}` on failure.
   """
-  @spec connect(t()) :: {:ok, any()} | {:error, any()}
-  def connect(%__MODULE__{client: client, path: path, port: port, connect_opts: opts}) do
-    client.connect(parse_connect_address(path), port, opts)
+  @spec connect(t(), timeout()) :: {:ok, any()} | {:error, any()}
+  def connect(
+        %__MODULE__{client: client, path: path, port: port, connect_opts: opts},
+        timeout \\ :infinity
+      ) do
+    client.connect(parse_connect_address(path), port, opts, timeout)
   end
 
   @doc """

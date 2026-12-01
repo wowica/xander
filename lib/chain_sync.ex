@@ -4,6 +4,7 @@ defmodule Xander.ChainSync do
   @active_n2c_versions [9, 10, 11, 12, 13, 14, 15, 16]
   @recv_timeout 5_000
   @retry_connect_interval 5_000
+  @connect_timeout 10_000
 
   # Number of msgRequestNext sent to the node without waiting for their
   # replies. Pipelining the requests can hide the network round trip to a
@@ -311,7 +312,7 @@ defmodule Xander.ChainSync do
       ) do
     Logger.debug("Connecting...")
 
-    case Transport.connect(transport) do
+    case Transport.connect(transport, @connect_timeout) do
       {:ok, socket} ->
         Logger.debug("Connected")
         data = %__MODULE__{data | socket: socket, buffer: MessageBuffer.new()}

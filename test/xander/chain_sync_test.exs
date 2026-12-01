@@ -12,7 +12,7 @@ defmodule Xander.ChainSyncTest do
   @encoded_cbor_data_tag 24
 
   defmodule TestClient do
-    def connect(_address, _port, _opts) do
+    def connect(_address, _port, _opts, _timeout) do
       {:ok, make_ref()}
     end
 
@@ -299,7 +299,7 @@ defmodule Xander.ChainSyncTest do
 
     test "schedules a connection retry on connection error" do
       defmodule FailingClient do
-        def connect(_address, _port, _opts) do
+        def connect(_address, _port, _opts, _timeout) do
           {:error, :econnrefused}
         end
       end
@@ -689,7 +689,7 @@ defmodule Xander.ChainSyncTest do
   defmodule FakeNodeClient do
     @next_request CBOR.encode([0])
 
-    def connect(_address, _port, opts) do
+    def connect(_address, _port, opts, _timeout) do
       Process.put(:fake_responses, Keyword.fetch!(opts, :responses))
       Process.put(:fake_replies, Keyword.fetch!(opts, :replies))
       {:ok, make_ref()}
@@ -2791,7 +2791,7 @@ defmodule Xander.ChainSyncTest do
   defmodule OneReadNodeClient do
     @next_request CBOR.encode([0])
 
-    defdelegate connect(address, port, opts), to: FakeNodeClient
+    defdelegate connect(address, port, opts, timeout), to: FakeNodeClient
     defdelegate recv(socket, length, timeout), to: FakeNodeClient
     defdelegate close(socket), to: FakeNodeClient
 
