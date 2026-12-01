@@ -472,6 +472,51 @@ defmodule Xander.ChainSyncTest do
       GenServer.stop(pid)
     end
 
+    test "ignores start when the points of sync_from are an improper list" do
+      hash = String.duplicate("ab", 32)
+
+      for points <- [[{1, hash} | {2, hash}], [{1, hash} | :invalid]] do
+        {result, log} = with_log(fn -> start_syncing_from({:points, points}) end)
+        assert result == :ignore
+        assert log =~ "sync_from: {:points, points} expects a non-empty list"
+      end
+    end
+
+    test "ignores start when sync_from: {slot, block_hash} is not a valid point" do
+      hash = String.duplicate("ab", 32)
+
+      for point <- [
+            {1, "not a hash"},
+            {1, String.duplicate("ab", 31)},
+            {-1, hash},
+            {0x10000000000000000, hash},
+            {"1", hash},
+            {1, nil}
+          ] do
+        {result, log} = with_log(fn -> start_syncing_from(point) end)
+        assert result == :ignore
+        assert log =~ "sync_from: {slot, block_hash} expects"
+      end
+    end
+
+    @tag capture_log: true
+    test "accepts an upper-case hash in sync_from: {slot, block_hash}" do
+      {slot, hash} = block_point(1)
+      assert {:ok, pid} = start_syncing_from({slot, String.upcase(hash)})
+      assert {:disconnected, %ChainSync{sync_from: {^slot, ^hash}}} = :sys.get_state(pid)
+      GenServer.stop(pid)
+    end
+
+    defp start_syncing_from(sync_from) do
+      ChainSync.start_link(TestHandler,
+        network: :preview,
+        path: "/tmp/nonexistent.socket",
+        port: 0,
+        type: :socket,
+        sync_from: sync_from
+      )
+    end
+
     test "ignores start when a hash of sync_from: {:points, points} does not have 32 bytes" do
       hash = String.duplicate("ab", 32)
 

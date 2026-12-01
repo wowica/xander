@@ -129,7 +129,8 @@ defmodule Xander.ChainSync do
       * `:conway`, `:babbage` or `:alonzo` - the start of that era, on the
         networks for which the era boundary is known.
       * `:origin` - the start of the chain (only on `:yaci_devkit`).
-      * `{slot, block_hash}` - the block after the given point.
+      * `{slot, block_hash}` - the block after the given point. When the point
+        is not valid, an error is logged and `:ignore` is returned.
       * `{:points, [{slot, block_hash}, ...]}` - the block after the newest
         of the given points that is on the node's chain. The points can be
         in any order. Use it to resume from a checkpoint stored by the
@@ -257,6 +258,21 @@ defmodule Xander.ChainSync do
             :ignore
         end
 
+      match?({_slot, _block_hash}, sync_from) ->
+        case parse_point(sync_from) do
+          {:ok, point} ->
+            data = %__MODULE__{data | sync_from: point}
+            :gen_statem.start_link({:local, __MODULE__}, __MODULE__, data, [])
+
+          :error ->
+            Logger.error(
+              "sync_from: {slot, block_hash} expects a slot number and a hex encoded hash of " <>
+                "32 bytes, got: #{inspect(sync_from)}"
+            )
+
+            :ignore
+        end
+
       true ->
         :gen_statem.start_link({:local, __MODULE__}, __MODULE__, data, [])
     end
@@ -266,19 +282,20 @@ defmodule Xander.ChainSync do
   # The newest point is taken as the last block that the client handled, so a
   # wrong order would pass a rollback to a newer block to the client.
   defp parse_points([_ | _] = points) do
-    Enum.reduce_while(points, {:ok, []}, fn point, {:ok, acc} ->
-      case parse_point(point) do
-        {:ok, point} -> {:cont, {:ok, [point | acc]}}
-        :error -> {:halt, :error}
-      end
-    end)
-    |> case do
+    case parse_points(points, []) do
       {:ok, points} -> {:ok, points |> Enum.uniq() |> Enum.sort_by(&elem(&1, 0), :desc)}
       :error -> :error
     end
   end
 
   defp parse_points(_points), do: :error
+
+  defp parse_points([point | points], acc) do
+    with {:ok, point} <- parse_point(point), do: parse_points(points, [point | acc])
+  end
+
+  defp parse_points([], acc), do: {:ok, acc}
+  defp parse_points(_improper_tail, _acc), do: :error
 
   # A slot has 64 bits. The size of a larger number in CBOR has no limit, so the
   # points could be too large for one multiplexer segment.

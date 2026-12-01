@@ -78,6 +78,9 @@ msgIntersectNotFound, instead of `{:error, :intersection_not_found}`.
 `Xander.ChainSync.Intersection.find_intersection/3` still returns the error. It
 returns `{:error, {:unexpected_point, point}}` when the node finds a point that
 was not sent.
+- `Xander.ChainSync` with `sync_from: {slot, block_hash}` logs an error and
+returns `:ignore` when the point is not valid. A tuple that is not a point was
+treated as the tip of the node.
 - `Xander.Handshake.Response.validate/1` returns byte strings in the version
 table of a msgQueryReply as `%Xander.CBOR.Tag{}` instead of `%CBOR.Tag{}`.
 - `Xander.ChainSync` handles each reply from the node in its own event, with
@@ -179,6 +182,10 @@ the same slot as a point of another fork.
 
 - Fix `Xander.ChainSync` stopping at a Conway block whose outer array has an
 indefinite length.
+
+- Fix `Xander.ChainSync.start_link/2` raising for an improper list in
+`sync_from: {:points, points}`, and the process crashing for an upper-case hash in
+`sync_from: {slot, block_hash}`.
 
 - Fix `Xander.Messages` corrupting messages with a payload above 65,535 bytes. They
 are split into several multiplexer segments.
