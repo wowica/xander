@@ -130,6 +130,28 @@ refusal in `Xander.Query`. `Xander.Query` and `Xander.Transaction` now close the
 socket and connect again after 5 seconds. A reply that is split across reads is now
 read until it is complete.
 
+- Fix `Xander.Transaction` staying in the `disconnected` state forever when it
+can't connect to the node, when the handshake fails, or when the connection is
+lost. It now connects again after 5 seconds, like `Xander.Query`.
+
+- Fix `Xander.Transaction.send/2` never returning when the connection is lost
+while the process waits for the node, and the process crashing when it is lost
+before the transaction is sent, or over SSL. All the callers that wait now get
+`{:error, :disconnected}`. The process also sees at once that the connection is
+lost when no transaction is in progress.
+
+- Fix `Xander.Transaction` when the reply of the node is split across reads or
+multiplexer segments, for example a large rejection. The caller got
+`{:error, :parse_failed}`, and the rest of the reply could become the reply to the
+next transaction, or crash the process. The reply is now read until it is complete.
+When the rest does not arrive in 30 seconds, or when the node sends an invalid reply
+or more than one reply, the process connects again.
+`Xander.Transaction.Response.parse_response/1` returns different error reasons for
+invalid CBOR.
+
+- Fix `Xander.Transaction` taking data that the node sent before a transaction as
+the reply to that transaction. It now closes the connection and connects again.
+
 - Fix the recent points of `Xander.ChainSync` after a rollback to a point that has
 the same slot as a point of another fork.
 

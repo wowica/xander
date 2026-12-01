@@ -6,6 +6,7 @@ defmodule Xander.HandshakeTest do
   alias Xander.Handshake
   alias Xander.Handshake.Response
   alias Xander.Query
+  alias Xander.Transaction
   alias Xander.Transport
 
   # Serves the :chunks one by one, as separate socket reads, then times out.
@@ -114,6 +115,20 @@ defmodule Xander.HandshakeTest do
       capture_log(fn ->
         assert {:next_state, :disconnected, %Query{}, [{:state_timeout, 5_000, :retry_connect}]} =
                  Query.connected(:internal, :establish, data)
+      end)
+
+      assert_received {:closed, ^socket}
+    end
+
+    test "Xander.Transaction closes the socket and tries again after a reply: #{name}" do
+      Process.put(:chunks, [segment(unquote(reply))])
+      socket = make_ref()
+      data = %Transaction{transport: transport(), socket: socket, network: :preview}
+
+      capture_log(fn ->
+        assert {:next_state, :disconnected, %Transaction{socket: nil},
+                [{:state_timeout, 5_000, :retry_connect}]} =
+                 Transaction.connected(:internal, :establish, data)
       end)
 
       assert_received {:closed, ^socket}
