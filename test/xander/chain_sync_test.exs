@@ -560,7 +560,7 @@ defmodule Xander.ChainSyncTest do
     defp start_with_node(opts) do
       # A path in the build directory can be too long for a Unix socket.
       name = "xander-#{Base.url_encode64(:crypto.strong_rand_bytes(6))}.socket"
-      path = Path.join(System.tmp_dir!(), name)
+      path = Xander.TestSocket.path(name)
       on_exit(fn -> File.rm(path) end)
 
       {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ifaddr: {:local, path}])
@@ -1277,7 +1277,13 @@ defmodule Xander.ChainSyncTest do
         socket: socket
     }
 
-    {result, log} = with_log(fn -> ChainSync.catching_up(:internal, :find_intersection, data) end)
+    # Without colors, so that the log is the same in a terminal: the code that ends
+    # the color comes before the end of the line.
+    {result, log} =
+      with_log([colors: [enabled: false]], fn ->
+        ChainSync.catching_up(:internal, :find_intersection, data)
+      end)
+
     assert_received {:closed, ^socket}
 
     case result do
