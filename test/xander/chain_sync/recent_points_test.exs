@@ -137,6 +137,21 @@ defmodule Xander.ChainSync.RecentPointsTest do
       assert RecentPoints.newest(recent) == rollback_point
     end
 
+    # sync_from: {:points, points} can have points of several forks.
+    test "drops the points of other forks in the slot of the rollback point" do
+      [a9, b9, a8, b8] =
+        points = for slot <- [9, 8], c <- ["a", "b"], do: {slot, String.duplicate(c, 64)}
+
+      for {rollback_point, other} <- [{a9, b9}, {b9, a9}] do
+        recent = RecentPoints.rollback(RecentPoints.new(points), rollback_point)
+        assert recent.points == [rollback_point, a8, b8]
+        assert recent.size == 3
+        refute other in recent.points
+      end
+
+      assert RecentPoints.rollback(RecentPoints.new(points), b8).points == [b8]
+    end
+
     test "drops all points on a rollback to origin" do
       recent = points_up_to(5) |> RecentPoints.rollback(:origin)
       assert recent.points == [:origin]
