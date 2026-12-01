@@ -4,9 +4,10 @@ defmodule Xander.Transaction.Response do
   """
 
   @type error_reason ::
-          :cannot_decode_non_binary_values
-          | :cbor_function_clause_error
-          | :cbor_match_error
+          :incomplete_cbor_data
+          | {:invalid_cbor, Xander.CBOR.error()}
+          | :unknown_response
+          | :trailing_bytes
           | :invalid_format
           | :invalid_input
           | :disconnected
@@ -44,28 +45,62 @@ defmodule Xander.Transaction.Response do
   """
   @spec parse_response(binary() | nil) :: t()
   def parse_response(cbor_response) do
-    case Xander.Util.plex(cbor_response) do
-      {:ok, %{payload: cbor_response_payload}} ->
-        decode(cbor_response_payload)
-
-      {:error, reason} ->
-        {:error, reason}
+    with {:ok, %{payload: payload}} <- Xander.Util.plex(cbor_response) do
+      case decode_payload(payload) do
+        {:ok, response, <<>>} -> response
+        {:ok, _response, _rest} -> {:error, :trailing_bytes}
+        {:error, reason} -> {:error, reason}
+      end
     end
   end
 
-  defp decode(cbor_response_payload) do
-    case CBOR.decode(cbor_response_payload) do
-      {:ok, [1], <<>>} ->
-        {:ok, :accepted}
+  @doc """
+  Decodes the first response of a payload, without the multiplexer header.
+  Returns it together with the bytes that follow it.
 
-      {:ok, [2, failure_reason], <<>>} ->
-        {:rejected, failure_reason}
+  Returns `{:error, :incomplete_cbor_data}` when the payload does not hold the
+  complete response yet. After each other error, more bytes can't complete it.
 
-      {:ok, [3], <<>>} ->
-        {:error, :disconnected}
+  ## Examples
 
-      {:error, error} ->
-        {:error, error}
+      iex> Xander.Transaction.Response.decode_payload(CBOR.encode([1]) <> "rest")
+      {:ok, {:ok, :accepted}, "rest"}
+
+      iex> Xander.Transaction.Response.decode_payload(CBOR.encode([2, "invalid tx"]))
+      {:ok, {:rejected, "invalid tx"}, ""}
+
+      iex> Xander.Transaction.Response.decode_payload(<<0x82, 0x02>>)
+      {:error, :incomplete_cbor_data}
+
+      iex> Xander.Transaction.Response.decode_payload(<<0x82, 0xFF>>)
+      {:error, {:invalid_cbor, :unexpected_break}}
+
+      iex> Xander.Transaction.Response.decode_payload(CBOR.encode([9]))
+      {:error, :unknown_response}
+
+  """
+  @spec decode_payload(binary()) ::
+          {:ok, {:ok, :accepted} | {:rejected, any()}, binary()} | {:error, error_reason()}
+  def decode_payload(payload) do
+    # The cbor package gives the same errors for incomplete and invalid bytes.
+    case Xander.CBOR.decode(payload) do
+      {:ok, [1], rest} -> {:ok, {:ok, :accepted}, rest}
+      {:ok, [2, reason], rest} -> {:ok, {:rejected, to_cbor_package(reason)}, rest}
+      {:ok, [3], _rest} -> {:error, :disconnected}
+      {:ok, _response, _rest} -> {:error, :unknown_response}
+      {:error, :unexpected_end_of_input} -> {:error, :incomplete_cbor_data}
+      {:error, reason} -> {:error, {:invalid_cbor, reason}}
     end
   end
+
+  # The clients get the reason of a rejection with the structs of the cbor package.
+  defp to_cbor_package(%Xander.CBOR.Tag{tag: tag, value: value}),
+    do: %CBOR.Tag{tag: tag, value: to_cbor_package(value)}
+
+  defp to_cbor_package(list) when is_list(list), do: Enum.map(list, &to_cbor_package/1)
+
+  defp to_cbor_package(map) when is_map(map) and not is_struct(map),
+    do: Map.new(map, fn {key, value} -> {to_cbor_package(key), to_cbor_package(value)} end)
+
+  defp to_cbor_package(value), do: value
 end

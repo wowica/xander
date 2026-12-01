@@ -34,6 +34,21 @@ defmodule Xander.ChainSync.TransactionTest do
       assert {:ok, []} = Transaction.decode_block(block([]))
     end
 
+    test "decodes a block whose outer array has an indefinite length" do
+      bodies = [%{0 => [input(@tx_hash_a, 0)], 1 => [[bytes(@testnet_address_hex), 5]]}]
+      parts = Enum.map_join([@header, bodies, [], %{}, [0]], &CBOR.encode/1)
+      indefinite = <<0x82, @conway_era_index, 0x9F>> <> parts
+
+      assert {:ok, [%Transaction{valid?: false}] = txs} =
+               Transaction.decode_block(indefinite <> <<0xFF>>)
+
+      assert Transaction.decode_block(block(bodies, [0])) == {:ok, txs}
+
+      # No break after the last item, and one item more.
+      assert Transaction.decode_block(indefinite) == {:error, :invalid_block}
+      assert Transaction.decode_block(indefinite <> <<0, 0xFF>>) == {:error, :invalid_block}
+    end
+
     test "decodes inputs and outputs" do
       body = %{
         0 => set([input(@tx_hash_a, 0), input(@tx_hash_b, 3)]),

@@ -6,6 +6,7 @@ defmodule Xander.Handshake.Response do
 
   defstruct [:type, :version_number, :network_magic, :query]
 
+  alias Xander.CBOR
   alias Xander.Util
 
   @supported_versions [32783, 32784, 32785]
@@ -64,7 +65,7 @@ defmodule Xander.Handshake.Response do
       iex> payload = CBOR.encode([3, %{tag => [32783, 32784, 32785]}])
       iex> response = Xander.Util.plex_encode(payload)
       iex> Xander.Handshake.Response.validate(response)
-      {:versions, %{%CBOR.Tag{tag: :bytes, value: "supported"} => [32783, 32784, 32785]}}
+      {:versions, %{%Xander.CBOR.Tag{tag: :bytes, value: "supported"} => [32783, 32784, 32785]}}
 
       # Unknown message type
       iex> payload = CBOR.encode([99, "unknown"])
@@ -78,16 +79,37 @@ defmodule Xander.Handshake.Response do
       {:error, :invalid_format}
   """
   def validate(response) do
-    with {:ok, %{payload: payload}} <- Util.plex(response),
-         {:ok, decoded} <- decode_cbor(payload) do
-      process_decoded_message(decoded)
+    with {:ok, %{payload: payload}} <- Util.plex(response) do
+      validate_payload(payload)
     end
   end
 
-  defp decode_cbor(payload) do
+  @doc """
+  Validates the payload of the handshake response, like `validate/1`, without
+  the multiplexer header.
+
+  Returns `{:error, :incomplete_cbor_data}` when the payload does not hold the
+  complete response yet.
+
+  ## Examples
+
+      iex> Xander.Handshake.Response.validate_payload(<<0x83, 0x01>>)
+      {:error, :incomplete_cbor_data}
+
+      iex> Xander.Handshake.Response.validate_payload(<<0xFF>>)
+      {:error, {:invalid_cbor, :unexpected_break}}
+
+      iex> payload = CBOR.encode([1, 32784, [764824073, false]]) <> <<0>>
+      iex> Xander.Handshake.Response.validate_payload(payload)
+      {:error, :trailing_bytes}
+
+  """
+  def validate_payload(payload) do
     case CBOR.decode(payload) do
-      {:ok, decoded, ""} -> {:ok, decoded}
-      {:error, reason} -> {:error, reason}
+      {:ok, decoded, <<>>} -> process_decoded_message(decoded)
+      {:ok, _decoded, _rest} -> {:error, :trailing_bytes}
+      {:error, :unexpected_end_of_input} -> {:error, :incomplete_cbor_data}
+      {:error, reason} -> {:error, {:invalid_cbor, reason}}
     end
   end
 

@@ -73,17 +73,14 @@ defmodule Xander.ChainSync.IntersectionTest do
     }
   end
 
-  defp build_roll_backward_response(tip_slot, tip_block_bytes) do
-    # Empty point represents origin
-    point = []
-
+  defp build_intersect_not_found_response(tip_slot, tip_block_bytes) do
     # Build tip block
     tip = [
       [tip_slot, %CBOR.Tag{tag: :bytes, value: tip_block_bytes}],
       100
     ]
 
-    cbor_payload = CBOR.encode([3, point, tip])
+    cbor_payload = CBOR.encode([6, tip])
 
     # Wrap in multiplexer format: timestamp (4 bytes) + mode/protocol (2 bytes) + size (2 bytes) + payload
     timestamp = <<0, 0, 0, 0>>
@@ -248,7 +245,7 @@ defmodule Xander.ChainSync.IntersectionTest do
       tip_slot = 150_000_000
       tip_block_bytes = :crypto.strong_rand_bytes(32)
       tip_hash = Base.encode16(tip_block_bytes, case: :lower)
-      response = build_roll_backward_response(tip_slot, tip_block_bytes)
+      response = build_intersect_not_found_response(tip_slot, tip_block_bytes)
 
       transport = test_transport()
       socket = {:test_response, response}
@@ -263,7 +260,7 @@ defmodule Xander.ChainSync.IntersectionTest do
       tip_slot = 200_000_000
       tip_block_bytes = :crypto.strong_rand_bytes(32)
       tip_hash = Base.encode16(tip_block_bytes, case: :lower)
-      response = build_roll_backward_response(tip_slot, tip_block_bytes)
+      response = build_intersect_not_found_response(tip_slot, tip_block_bytes)
 
       transport = test_transport()
       socket = {:test_response, response}
@@ -300,6 +297,63 @@ defmodule Xander.ChainSync.IntersectionTest do
         end)
 
       assert log =~ "Error finding initial intersection"
+    end
+  end
+
+  describe "find_target/4 for the tip" do
+    defp segment(term) do
+      payload = CBOR.encode(term)
+      <<0::32, 0, 5, byte_size(payload)::16, payload::binary>>
+    end
+
+    test "asks for a point that does not exist, and sends no msgRequestNext" do
+      transport = %Transport{test_transport() | client: FoundClient}
+      Process.put(:response, build_intersect_not_found_response(100, <<7::256>>))
+
+      assert {:ok, %IntersectionTarget{slot: 100, block_bytes: <<7::256>>}} =
+               Intersection.find_target(transport, make_ref(), nil)
+
+      assert_received {:sent, <<_header::binary-size(8), payload::binary>>}
+
+      assert {:ok, [4, [[1, %CBOR.Tag{tag: :bytes, value: <<0::256>>}]]], ""} =
+               CBOR.decode(payload)
+
+      refute_received {:sent, _}
+    end
+
+    test "reads a reply split across socket reads" do
+      response = build_intersect_not_found_response(100, <<7::256>>)
+      <<first::binary-size(5), second::binary-size(20), third::binary>> = response
+      Process.put(:chunks, [first, second, third])
+      transport = %Transport{test_transport() | client: ChunkedClient}
+
+      assert {:ok, %IntersectionTarget{slot: 100}} =
+               Intersection.find_target(transport, make_ref(), nil)
+    end
+
+    test "returns the genesis target when the node has no blocks" do
+      socket = {:test_response, segment([6, [[], 0]])}
+
+      assert Intersection.find_target(test_transport(), socket, nil) ==
+               {:ok, Ledger.genesis_target()}
+    end
+
+    test "returns an error for each other reply" do
+      tip = [[1, %CBOR.Tag{tag: :bytes, value: <<1::256>>}], 1]
+
+      for message <- [[1], [3, [], tip], [5, [], tip], [6, 1], [99]] do
+        log =
+          capture_log(fn ->
+            assert {:error, :error_finding_initial_intersection} =
+                     Intersection.find_target(
+                       test_transport(),
+                       {:test_response, segment(message)},
+                       nil
+                     )
+          end)
+
+        assert log =~ "Error finding initial intersection"
+      end
     end
   end
 
@@ -391,32 +445,16 @@ defmodule Xander.ChainSync.IntersectionTest do
       assert log =~ "Find intersection response failed"
     end
 
-    test "returns intersection when point slot matches but different origin format" do
-      # Test the case where IntersectFound matches but not the specific pattern match
-      # This tests the second clause: {:ok, %IntersectFound{} = intersect}
-      tip_slot = 150_000_000
-      tip_block_bytes = :crypto.strong_rand_bytes(32)
-
-      # Build response with different slot/bytes than requested
-      response_slot = 99_999
-      response_bytes = :crypto.strong_rand_bytes(32)
-
+    test "returns an error when the found point was not sent" do
       response =
-        build_intersect_found_response(response_slot, response_bytes, tip_slot, tip_block_bytes)
+        build_intersect_found_response(99_999, <<1::256>>, 150_000_000, <<0::256>>)
 
-      transport = test_transport()
       socket = {:test_response, response}
 
-      # Request with different slot/bytes - should still return the intersect found
-      # because it matches the IntersectFound pattern but not the specific slot/bytes
-      requested_slot = 100_000
-      requested_bytes = :crypto.strong_rand_bytes(32)
-
-      assert {:ok, intersect} =
-               Intersection.find_intersection(transport, socket, requested_slot, requested_bytes)
-
-      # The response point should be what was in the response, not what was requested
-      assert intersect.point.slot_number == response_slot
+      for {slot, bytes} <- [{100_000, <<1::256>>}, {99_999, <<2::256>>}, {nil, nil}] do
+        assert {:error, {:unexpected_point, %{slot_number: 99_999}}} =
+                 Intersection.find_intersection(test_transport(), socket, slot, bytes)
+      end
     end
   end
 

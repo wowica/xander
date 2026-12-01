@@ -29,8 +29,7 @@ defmodule Xander.ChainSync.RecentPoints do
   # From 20 on, each offset is at most 10% larger than the one before it, so
   # the rollback is at most 10% deeper than necessary, counted in points.
   # These are at most 88 points, so msgFindIntersect has less than 4,000
-  # bytes. It must fit in one multiplexer segment (65,535 bytes), because
-  # Xander.Messages does not split messages.
+  # bytes. It fits in one multiplexer segment (65,535 bytes).
   @intersect_offsets Enum.to_list(0..9) ++
                        for(doubling <- 0..7, n <- 10..19, do: Bitwise.bsl(n, doubling))
 
@@ -76,17 +75,20 @@ defmodule Xander.ChainSync.RecentPoints do
   end
 
   @doc """
-  Drops the points that are newer than the rollback point. The rollback
-  point becomes the newest point.
+  Drops the points that are newer than the rollback point, and the other points
+  in its slot, which are of other forks. The rollback point becomes the newest
+  point.
+
+  The older points are kept, also those that were given at the start and can be
+  of other forks. Which of them are ancestors of the rollback point is not
+  known, and without them a deeper rollback could not be resumed from.
   """
   @spec rollback(t(), point()) :: t()
   def rollback(%__MODULE__{points: points}, point) do
     rollback_slot = slot(point)
 
-    case Enum.drop_while(points, &(slot(&1) > rollback_slot)) do
-      [^point | _] = kept -> kept |> new() |> trim()
-      kept -> [point | kept] |> new() |> trim()
-    end
+    older = Enum.drop_while(points, &(slot(&1) >= rollback_slot))
+    [point | older] |> new() |> trim()
   end
 
   @doc """

@@ -10,6 +10,7 @@ defmodule Xander.ChainSync.ResponseTest do
     Block,
     Header,
     IntersectFound,
+    IntersectNotFound,
     RollBackward,
     RollForward
   }
@@ -167,16 +168,92 @@ defmodule Xander.ChainSync.ResponseTest do
              } = parsed_tip
     end
 
-    test "returns intersection_not_found error for msgIntersectNotFound without a warning" do
-      tip = [[150_000_000, %CBOR.Tag{tag: :bytes, value: :crypto.strong_rand_bytes(32)}], 400]
-      cbor_data = CBOR.encode([6, tip])
+    test "decodes IntersectNotFound response with tip" do
+      tip = [[150_000_000, %CBOR.Tag{tag: :bytes, value: <<7::256>>}], 400]
 
-      log =
-        ExUnit.CaptureLog.capture_log(fn ->
-          assert {:error, :intersection_not_found} = Response.decode(cbor_data)
+      assert {:ok, %IntersectNotFound{tip: %Block{slot_number: 150_000_000, bytes: <<7::256>>}}} =
+               Response.decode(CBOR.encode([6, tip]))
+    end
+
+    test "decodes a tip at the origin as a tip with no slot and no hash" do
+      tip = [[], 0]
+
+      assert {:ok, %RollBackward{point: point, tip: tip1}} =
+               Response.decode(CBOR.encode([3, [], tip]))
+
+      assert {:ok, %IntersectFound{tip: tip2}} = Response.decode(CBOR.encode([5, [], tip]))
+      assert {:ok, %IntersectNotFound{tip: tip3}} = Response.decode(CBOR.encode([6, tip]))
+      assert [point, tip1, tip2, tip3] == [%{}, %{}, %{}, %{}]
+    end
+
+    test "returns an error for each malformed shape" do
+      tip = [[1, %CBOR.Tag{tag: :bytes, value: <<1::256>>}], 1]
+      block = fn bytes -> %CBOR.Tag{tag: 24, value: %CBOR.Tag{tag: :bytes, value: bytes}} end
+
+      header = fn body -> CBOR.encode([7, [[body, []], [], [], %{}, []]]) end
+
+      for {message, error} <- [
+            # The header is not a tag with bytes.
+            {[2, 1, tip], :invalid_header},
+            {[2, %CBOR.Tag{tag: 24, value: "text"}, tip], :invalid_header},
+            {[2, %CBOR.Tag{tag: 25, value: %CBOR.Tag{tag: :bytes, value: ""}}, tip],
+             :invalid_header},
+            # The block is invalid, or is cut off.
+            {[2, block.(<<0xFF>>), tip], {:invalid_block, :unexpected_break}},
+            {[2, block.(<<0x82, 0x07>>), tip], {:invalid_block, :unexpected_end_of_input}},
+            {[2, block.(<<>>), tip], {:invalid_block, :unexpected_end_of_input}},
+            # The block number and the slot are not integers.
+            {[2, block.(header.(["1", 20, 2, 3, 4, 5, 4, 7, 8, 9])), tip], :unsupported_era},
+            {[2, block.(header.([1, "20", 2, 3, 4, 5, 4, 7, 8, 9])), tip], :unsupported_era},
+            # The tip has a different shape.
+            {[3, [], 1], :invalid_tip},
+            {[3, [], []], :invalid_tip},
+            {[3, [], [[1, 2], 1]], :invalid_tip},
+            {[3, [], [[], "0"]], :invalid_tip},
+            {[3, [], [[], -1]], :invalid_tip},
+            {[3, [], [[-1, %CBOR.Tag{tag: :bytes, value: <<1::256>>}], 1]], :invalid_tip},
+            {[3, [], [[1, %CBOR.Tag{tag: :bytes, value: <<1::248>>}], 1]], :invalid_tip},
+            {[6, 1], :invalid_tip},
+            # The point has a different shape.
+            {[3, 1, tip], :invalid_point},
+            {[3, [1], tip], :invalid_point},
+            {[3, [1, 2], tip], :invalid_point},
+            {[3, ["1", %CBOR.Tag{tag: :bytes, value: <<1::256>>}], tip], :invalid_point},
+            {[3, [-1, %CBOR.Tag{tag: :bytes, value: <<1::256>>}], tip], :invalid_point},
+            {[3, [1, %CBOR.Tag{tag: :bytes, value: ""}], tip], :invalid_point},
+            {[3, [1, %CBOR.Tag{tag: :bytes, value: <<1::248>>}], tip], :invalid_point},
+            {[5, [1, %CBOR.Tag{tag: :bytes, value: <<1::264>>}], tip], :invalid_point},
+            {[5, %{}, tip], :invalid_point}
+          ] do
+        capture_log(fn ->
+          assert Response.decode(CBOR.encode(message)) == {:error, error}
         end)
+      end
+    end
 
-      refute log =~ "Unknown response"
+    # These made the decoder raise, and that stopped the process.
+    test "returns an error for a message with a URI or a bignum that can't be decoded" do
+      uri = <<0xD8, 32, 0x61, 0xFF>>
+      assert {:error, :unknown_response} = Response.decode(<<0x81, uri::binary>>)
+      assert {:error, :invalid_point} = Response.decode(<<0x83, 3, uri::binary, 0x82, 0x80, 0>>)
+      assert {:error, :invalid_tip} = Response.decode(<<0x83, 3, 0x80, uri::binary>>)
+
+      bignum = <<0xC3, 0x5A, 600_000::32, :binary.copy(<<0xFF>>, 600_000)::binary>>
+
+      assert {:error, {:invalid_cbor, :bignum_too_large}} =
+               Response.decode(<<0x81, bignum::binary>>)
+    end
+
+    test "tells invalid CBOR from incomplete CBOR" do
+      for bytes <- [<<0x1C>>, <<0x82, 0x03, 0x1E>>, <<0xFF>>, <<0x82, 0x03, 0xFF>>] do
+        assert {:error, {:invalid_cbor, _reason}} = Response.decode(bytes)
+      end
+
+      message = CBOR.encode([3, [], [[], 0]])
+
+      for size <- 0..(byte_size(message) - 1) do
+        assert Response.decode(binary_part(message, 0, size)) == {:error, :incomplete_cbor_data}
+      end
     end
 
     test "returns error for unknown response type" do
@@ -296,6 +373,28 @@ defmodule Xander.ChainSync.ResponseTest do
                Response.decode(alonzo_roll_forward(6_236_060, 64_024))
 
       assert %Header{era: :alonzo, block_number: 6_236_060, block_body_size: 64_024} = header
+    end
+
+    test "rejects a block number, slot or size that is not an unsigned integer" do
+      for {era_index, header_body, size_index} <- [
+            {5, alonzo_header_body(10, 4), 7},
+            {6, babbage_header_body(10, 4), 6},
+            {7, babbage_header_body(10, 4), 6}
+          ],
+          index <- [0, 1, size_index] do
+        decode_with = fn value ->
+          Response.decode(roll_forward(era_index, List.replace_at(header_body, index, value)))
+        end
+
+        assert {:ok, %RollForward{}} = decode_with.(0)
+
+        capture_log(fn ->
+          for value <- [-1, "1", nil, 1.0, [], %CBOR.Tag{tag: :bytes, value: <<1>>}] do
+            assert decode_with.(value) == {:error, :unsupported_era},
+                   "era #{era_index}, field #{index}: #{inspect(value)}"
+          end
+        end)
+      end
     end
 
     test "rejects an alonzo era block with a babbage header body" do
@@ -596,7 +695,7 @@ defmodule Xander.ChainSync.ResponseTest do
   describe "block hash encoding" do
     test "hash is lowercase hex encoded" do
       # Create a known block bytes value
-      block_bytes = <<0xAB, 0xCD, 0xEF, 0x12, 0x34>>
+      block_bytes = <<0xABCDEF1234::40, 0::216>>
 
       point_slot_number = 1000
 
@@ -617,8 +716,30 @@ defmodule Xander.ChainSync.ResponseTest do
       assert {:ok, %IntersectFound{point: parsed_point}} = Response.decode(cbor_data)
 
       # Verify hash is lowercase hex
-      assert parsed_point.hash == "abcdef1234"
+      assert parsed_point.hash == "abcdef1234" <> String.duplicate("0", 54)
       assert parsed_point.hash == String.downcase(parsed_point.hash)
     end
+  end
+end
+
+defmodule Xander.ChainSync.ResponseLogTest do
+  # Not async: the log level of a module is global.
+  use ExUnit.Case, async: false
+
+  import ExUnit.CaptureLog
+
+  alias Xander.ChainSync.Response
+
+  setup do
+    # The test helper only logs errors.
+    Logger.put_module_level(Response, :debug)
+    on_exit(fn -> Logger.delete_module_level(Response) end)
+  end
+
+  test "logs a warning for an unknown message, and not for msgIntersectNotFound" do
+    tip = [[150_000_000, %CBOR.Tag{tag: :bytes, value: <<7::256>>}], 400]
+
+    assert capture_log(fn -> Response.decode(CBOR.encode([99])) end) =~ "Unknown response"
+    refute capture_log(fn -> Response.decode(CBOR.encode([6, tip])) end) =~ "Unknown response"
   end
 end

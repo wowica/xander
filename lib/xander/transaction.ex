@@ -6,6 +6,7 @@ defmodule Xander.Transaction do
   @behaviour :gen_statem
 
   alias Xander.Handshake
+  alias Xander.MessageBuffer
   alias Xander.Messages
   alias Xander.Transaction.Hash
   alias Xander.Transaction.Response
@@ -14,8 +15,19 @@ defmodule Xander.Transaction do
   require Logger
 
   @active_n2c_versions [9, 10, 11, 12, 13, 14, 15, 16, 17]
+  @retry_connect_interval 5_000
 
-  defstruct [:transport, :socket, :network, queue: :queue.new()]
+  # How long the process waits for more bytes when it has only a part of a reply.
+  @partial_reply_timeout 30_000
+
+  defstruct [
+    :transport,
+    :socket,
+    :network,
+    queue: :queue.new(),
+    # The bytes of a reply that is not complete yet.
+    buffer: MessageBuffer.new()
+  ]
 
   @typedoc """
   Type defining the Transaction struct.
@@ -24,7 +36,8 @@ defmodule Xander.Transaction do
           transport: Transport.t(),
           socket: any(),
           network: any(),
-          queue: :queue.queue()
+          queue: :queue.queue(),
+          buffer: MessageBuffer.t()
         }
   @type tx_id :: binary()
 
@@ -40,9 +53,17 @@ defmodule Xander.Transaction do
   ```elixir
   Xander.Transaction.send(tx_hash)
   ```
+
+  Returns `{:error, :disconnected}` when there is no connection to the node, or
+  when it is lost before the node replies. In the second case, the node can have
+  received the transaction. It is not sent again after the process connects
+  again.
+
+  Returns `{:error, :parse_failed}` when the reply of the node is not valid. The
+  process then connects again.
   """
   @spec send(atom() | pid(), binary()) ::
-          {:accepted, tx_id()} | {:rejected, binary()} | {:error, binary()}
+          {:accepted, tx_id()} | {:rejected, any()} | {:error, :disconnected | :parse_failed}
   def send(pid \\ __MODULE__, tx_hash) do
     :gen_statem.call(pid, {:request, :send_tx, tx_hash})
   end
@@ -102,10 +123,15 @@ defmodule Xander.Transaction do
   @doc """
   Emits events when in the `disconnected` state.
   """
-  @spec disconnected(:info | :internal | {:call, any()}, any(), t()) ::
-          {:next_state, :disconnected, t()}
-          | {:next_state, :connected, t(), [{:next_event, :internal, :establish}]}
-          | {:keep_state, t(), [{:reply, any(), {:error, :disconnected}}]}
+  @spec disconnected(:info | :internal | :state_timeout | {:call, any()}, any(), t()) ::
+          {:next_state, :connected, t(), [{:next_event, :internal, :establish}]}
+          | {:keep_state, t(),
+             [
+               {:reply, any(), {:error, :disconnected}}
+               | {:next_event, :internal, :connect}
+               | {:state_timeout, pos_integer(), :retry_connect}
+             ]}
+          | :keep_state_and_data
   def disconnected(
         :internal,
         :connect,
@@ -121,8 +147,12 @@ defmodule Xander.Transaction do
 
       {:error, reason} ->
         Logger.error("Error reaching socket #{inspect(reason)}")
-        {:next_state, :disconnected, data}
+        {:keep_state, data, [retry_connect_action()]}
     end
+  end
+
+  def disconnected(:state_timeout, :retry_connect, data) do
+    {:keep_state, data, [{:next_event, :internal, :connect}]}
   end
 
   def disconnected({:call, from}, _command, data) do
@@ -130,13 +160,15 @@ defmodule Xander.Transaction do
     {:keep_state, data, actions}
   end
 
+  # Messages from a connection that was already closed.
+  def disconnected(:info, _message, _data), do: :keep_state_and_data
+
   @doc """
   Emits events when in the `connected` state. Must transition to the
   `idle` state prior to sending queries to the node.
   """
   @spec connected(:info | :internal, :establish | any(), t()) ::
-          {:next_state, :disconnected, t()}
-          | {:next_state, :idle, t()}
+          {:next_state, :disconnected | :idle, t(), [:gen_statem.action()]}
   def connected(
         :internal,
         :establish,
@@ -146,36 +178,39 @@ defmodule Xander.Transaction do
 
     version_message = Handshake.Proposal.version_message(@active_n2c_versions, network)
 
-    with :ok <- Transport.send(transport, socket, version_message),
-         {:ok, version_response} <- Transport.recv(transport, socket, 0, _timeout = 5_000),
-         {:ok, _handshake_response} <- Handshake.Response.validate(version_response) do
-      # Simply ignoring the handshake response for now.
-      # We might want to look into it later.
-      Logger.info("Handshake successful")
+    case Handshake.propose(transport, socket, version_message, _timeout = 5_000) do
+      {:ok, _handshake_response} ->
+        # Simply ignoring the handshake response for now.
+        # We might want to look into it later.
+        Logger.info("Handshake successful")
 
-      # When handshake is successful, we transition to the idle state and
-      # wait for clients to send transactions.
-      {:next_state, :idle, data}
-    else
+        # When handshake is successful, we transition to the idle state and
+        # wait for clients to send transactions.
+        wait_in_idle(data, [])
+
       {:refused, response} ->
         Logger.error("Handshake refused by node. Response: #{inspect(response)}")
-
-        {:next_state, :disconnected, data}
+        disconnect_and_retry(data)
 
       {:error, reason} ->
         Logger.error("Error establishing connection #{inspect(reason)}")
-        {:next_state, :disconnected, data}
+        disconnect_and_retry(data)
     end
   end
 
+  @doc """
+  Emits events when in the `busy` state. The process waits for the reply of the
+  node to the first transaction in the queue.
+  """
   @spec busy(
-          :info | :internal | {:call, any()},
-          {:request, atom(), atom()} | {:tcp_closed, any()},
+          :info | :internal | :state_timeout | {:call, any()},
+          {:request, atom(), atom()} | :send_tx | :partial_reply | any(),
           t()
         ) ::
-          {:next_state, :disconnected, t()}
-          | {:next_state, :disconnected | :idle, t(), [{:reply, any(), {:error | :ok, any()}}]}
-          | {:keep_state, t(), [{:next_event, :internal, :send_tx}]}
+          {:next_state, :disconnected | :idle | :busy, t(), [:gen_statem.action()]}
+          | {:keep_state, t()}
+          | {:keep_state, t(), [:gen_statem.action()]}
+          | :keep_state_and_data
   def busy(_event_type, _event_content, _data)
 
   # Handle new transaction requests while busy
@@ -196,61 +231,87 @@ defmodule Xander.Transaction do
         :send_tx,
         %__MODULE__{transport: transport, socket: socket, queue: queue} = data
       ) do
-    case :queue.peek(queue) do
-      {:value, {_from, tx_hash}} ->
-        :ok = Transport.setopts(transport, socket, active: :once)
+    {:value, {_from, tx_hash}} = :queue.peek(queue)
 
-        :ok = Transport.send(transport, socket, Messages.transaction(tx_hash))
-        {:keep_state, data}
-
-      :empty ->
-        # No more transactions to process, transition to idle
-        {:next_state, :idle, data}
+    with :ok <- Transport.setopts(transport, socket, active: :once),
+         :ok <- Transport.send(transport, socket, Messages.transaction(tx_hash)) do
+      {:keep_state, data}
+    else
+      {:error, reason} ->
+        Logger.error("Could not send the transaction: #{inspect(reason)}")
+        disconnect_and_retry(data)
     end
   end
 
-  def busy(:info, {:tcp_closed, _socket}, %__MODULE__{socket: _data_socket} = data) do
+  def busy(:info, {closed, socket}, %__MODULE__{socket: socket} = data)
+      when closed in [:tcp_closed, :ssl_closed] do
     Logger.error("Connection closed while in busy")
-    {:next_state, :disconnected, data}
+    disconnect_and_retry(data)
   end
 
-  def busy(:info, {:tcp_error, _socket, reason}, %__MODULE__{socket: _data_socket} = data) do
+  def busy(:info, {error, socket, reason}, %__MODULE__{socket: socket} = data)
+      when error in [:tcp_error, :ssl_error] do
     Logger.error("Connection error while in busy: #{inspect(reason)}")
-    {:next_state, :disconnected, data}
+    disconnect_and_retry(data)
   end
 
-  # Handle response from node
+  # Handle response from node. One read from the socket can hold only a part of
+  # it, so the bytes are kept until it is complete. Only one transaction at a
+  # time is sent to the node, so nothing can follow the response.
   def busy(
         :info,
-        {_tcp_or_ssl, _socket, bytes},
-        %__MODULE__{} = data
-      ) do
-    case Response.parse_response(bytes) do
-      {:ok, response} ->
-        process_queue_item(data, {:ok, response})
+        {tcp_or_ssl, socket, bytes},
+        %__MODULE__{socket: socket} = data
+      )
+      when tcp_or_ssl in [:tcp, :ssl] do
+    buffer = MessageBuffer.append(data.buffer, bytes)
 
-      {:rejected, reason} ->
-        process_queue_item(data, {:rejected, reason})
+    case MessageBuffer.next_message(buffer, &Response.decode_payload/1) do
+      {:incomplete, buffer} ->
+        wait_for_rest_of_reply(%__MODULE__{data | buffer: buffer})
 
       {:error, reason} ->
         Logger.error("Failed to parse response: #{inspect(reason)}")
-        process_queue_item(data, {:error, :parse_failed})
+        reply_and_disconnect(data, {:error, :parse_failed})
+
+      {:ok, response, buffer} ->
+        if MessageBuffer.pending?(buffer) do
+          Logger.error("The node sent more data than one reply")
+          reply_and_disconnect(data, response)
+        else
+          process_queue_item(%__MODULE__{data | buffer: buffer}, response)
+        end
     end
   end
+
+  def busy(:state_timeout, :partial_reply, %__MODULE__{} = data) do
+    Logger.error(
+      "The node did not send the rest of a reply in #{@partial_reply_timeout} ms, " <>
+        "connecting again"
+    )
+
+    disconnect_and_retry(data)
+  end
+
+  # Messages from a connection that was already closed.
+  def busy(:info, _message, _data), do: :keep_state_and_data
 
   @doc """
   Emits events when in the `idle` state.
   This maps to the StIdle state in the Cardano Local State Query protocol.
   This is the state where the process waits for a query to be made and the
   queue is empty.
+
+  The socket is in active mode, so that the process knows at once when the
+  connection is closed.
   """
   @spec idle(
           :info | :internal | {:call, any()},
-          {:request, atom(), atom()} | {:tcp_closed, any()},
+          {:request, atom(), atom()} | any(),
           t()
         ) ::
-          {:next_state, :disconnected, t()}
-          | {:next_state, :busy, t(), [{:next_event, :internal, :send_tx}]}
+          {:next_state, :disconnected | :busy, t(), [:gen_statem.action()]}
+          | :keep_state_and_data
   def idle(_event_type, _event_content, _data)
 
   # Handle call from dependent process to send a transaction
@@ -269,12 +330,60 @@ defmodule Xander.Transaction do
   end
 
   # Handle socket closure in idle state
-  def idle(:info, {:tcp_closed, socket}, %__MODULE__{socket: socket} = data) do
+  def idle(:info, {closed, socket}, %__MODULE__{socket: socket} = data)
+      when closed in [:tcp_closed, :ssl_closed] do
     Logger.error("Connection closed while in idle")
-    {:next_state, :disconnected, data}
+    disconnect_and_retry(data)
   end
 
-  defp process_queue_item(data, result) do
+  def idle(:info, {error, socket, reason}, %__MODULE__{socket: socket} = data)
+      when error in [:tcp_error, :ssl_error] do
+    Logger.error("Connection error while in idle: #{inspect(reason)}")
+    disconnect_and_retry(data)
+  end
+
+  # The node has nothing to reply to. These bytes must not become the reply to the
+  # next transaction.
+  def idle(:info, {tcp_or_ssl, socket, _bytes}, %__MODULE__{socket: socket} = data)
+      when tcp_or_ssl in [:tcp, :ssl] do
+    Logger.error("The node sent data that was not requested, connecting again")
+    disconnect_and_retry(data)
+  end
+
+  # Messages from a connection that was already closed.
+  def idle(:info, _message, _data), do: :keep_state_and_data
+
+  defp process_queue_item(%__MODULE__{} = data, response) do
+    {reply_action, new_data} = take_queue_item(data, response)
+
+    # Check if there are more items in the queue.
+    # These are from calls that came in while the current transaction was being processed.
+    case :queue.is_empty(new_data.queue) do
+      true ->
+        wait_in_idle(new_data, [reply_action])
+
+      false ->
+        # The state does not change, so the timeout for the rest of the reply is
+        # not cancelled automatically.
+        actions = [
+          reply_action,
+          {:state_timeout, :cancel},
+          {:next_event, :internal, :send_tx}
+        ]
+
+        {:next_state, :busy, new_data, actions}
+    end
+  end
+
+  # The bytes that follow on this connection could become the reply to a different
+  # transaction, so only the first caller gets the result.
+  defp reply_and_disconnect(%__MODULE__{} = data, result) do
+    {reply_action, new_data} = take_queue_item(data, result)
+    {:next_state, :disconnected, new_data, actions} = disconnect_and_retry(new_data)
+    {:next_state, :disconnected, new_data, [reply_action | actions]}
+  end
+
+  defp take_queue_item(%__MODULE__{} = data, result) do
     {{:value, {caller, tx_hash}}, new_data} =
       get_and_update_in(data.queue, &:queue.out/1)
 
@@ -287,16 +396,44 @@ defmodule Xander.Transaction do
         _ -> result
       end
 
-    actions = [{:reply, caller, submission_result}]
+    {{:reply, caller, submission_result}, new_data}
+  end
 
-    # Check if there are more items in the queue.
-    # These are from calls that came in while the current transaction was being processed.
-    case :queue.is_empty(new_data.queue) do
-      true ->
-        {:next_state, :idle, new_data, actions}
+  defp wait_for_rest_of_reply(%__MODULE__{transport: transport, socket: socket} = data) do
+    case Transport.setopts(transport, socket, active: :once) do
+      :ok ->
+        {:keep_state, data, [{:state_timeout, @partial_reply_timeout, :partial_reply}]}
 
-      false ->
-        {:next_state, :busy, new_data, actions ++ [{:next_event, :internal, :send_tx}]}
+      {:error, reason} ->
+        Logger.error("Could not set the socket to active mode: #{inspect(reason)}")
+        disconnect_and_retry(data)
     end
   end
+
+  defp wait_in_idle(%__MODULE__{transport: transport, socket: socket} = data, actions) do
+    case Transport.setopts(transport, socket, active: :once) do
+      :ok ->
+        {:next_state, :idle, data, actions}
+
+      {:error, reason} ->
+        Logger.error("Could not set the socket to active mode: #{inspect(reason)}")
+        {:next_state, :disconnected, data, retry_actions} = disconnect_and_retry(data)
+        {:next_state, :disconnected, data, actions ++ retry_actions}
+    end
+  end
+
+  # The callers that wait get a reply. Their transactions are not sent on the
+  # next connection, because the node can have received the first of them.
+  defp disconnect_and_retry(%__MODULE__{transport: transport, socket: socket} = data) do
+    _ = Transport.close(transport, socket)
+
+    replies =
+      for {from, _tx_hash} <- :queue.to_list(data.queue),
+          do: {:reply, from, {:error, :disconnected}}
+
+    data = %__MODULE__{data | socket: nil, queue: :queue.new(), buffer: MessageBuffer.new()}
+    {:next_state, :disconnected, data, replies ++ [retry_connect_action()]}
+  end
+
+  defp retry_connect_action, do: {:state_timeout, @retry_connect_interval, :retry_connect}
 end

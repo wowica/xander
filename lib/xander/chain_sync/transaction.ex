@@ -22,6 +22,8 @@ defmodule Xander.ChainSync.Transaction do
   created it and the output's `:index`.
   """
 
+  alias Xander.CBOR
+
   defmodule Input do
     @moduledoc """
     A reference to an output created by a previous transaction.
@@ -152,12 +154,14 @@ defmodule Xander.ChainSync.Transaction do
   defp split_block(block_bytes) do
     with {:ok, @hfc_wrapper_size, rest} <- array_header(block_bytes),
          {:ok, _era_index, rest} <- CBOR.decode(rest),
-         {:ok, @block_size, rest} <- array_header(rest),
+         {:ok, block_size, rest} when block_size in [@block_size, :indefinite] <-
+           array_header(rest),
          {:ok, _header, rest} <- CBOR.decode(rest),
          {:ok, raw_bodies, rest} <- raw_array_items(rest),
          {:ok, _witness_sets, rest} <- CBOR.decode(rest),
          {:ok, _auxiliary_data, rest} <- CBOR.decode(rest),
-         {:ok, invalid_indexes, _rest} <- CBOR.decode(rest),
+         {:ok, invalid_indexes, rest} <- CBOR.decode(rest),
+         :ok <- end_of_block(block_size, rest),
          {:ok, invalid_indexes} <- unwrap_list(invalid_indexes) do
       {:ok, raw_bodies, invalid_indexes}
     else
@@ -166,6 +170,11 @@ defmodule Xander.ChainSync.Transaction do
       :error -> {:error, :invalid_block}
     end
   end
+
+  # A block of indefinite length has a break after its last item.
+  defp end_of_block(@block_size, _rest), do: :ok
+  defp end_of_block(:indefinite, <<0xFF, _rest::binary>>), do: :ok
+  defp end_of_block(:indefinite, _rest), do: :error
 
   defp decode_bodies(raw_bodies, invalid_indexes) do
     raw_bodies
