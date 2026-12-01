@@ -356,6 +356,8 @@ defmodule Xander.ChainSync do
   # Messages from a connection that was already closed.
   def disconnected(:info, _message, _data), do: :keep_state_and_data
 
+  def disconnected(type, event, _data), do: ignore_event(:disconnected, type, event)
+
   def connected(
         :internal,
         :establish,
@@ -385,6 +387,15 @@ defmodule Xander.ChainSync do
 
   # A message that the process sent to itself on a previous connection.
   def connected(:info, {:next_message, _socket}, _data), do: :keep_state_and_data
+
+  def connected(type, event, _data), do: ignore_event(:connected, type, event)
+
+  # The API of this module sends no casts, but other code can send any event to
+  # the process. A call needs a reply, so calls are not handled here.
+  defp ignore_event(state, type, event) do
+    Logger.debug("Ignoring an event in #{state}: #{inspect({type, event})}")
+    :keep_state_and_data
+  end
 
   # The catching_up state finds the intersection with the node's chain,
   # reading the node's replies synchronously, then starts requesting blocks
@@ -417,6 +428,8 @@ defmodule Xander.ChainSync do
   # The socket is only in active mode in the syncing state. Handle socket
   # messages as syncing does in case one is delivered before the transition.
   def catching_up(:info, message, data), do: syncing(:info, message, data)
+
+  def catching_up(type, event, _data), do: ignore_event(:catching_up, type, event)
 
   # A client that got no event has no state that depends on the recent points.
   # Dropping them makes the next connection use sync_from again. The points of
@@ -527,6 +540,8 @@ defmodule Xander.ChainSync do
   def syncing(:info, _message, _data), do: :keep_state_and_data
 
   def syncing({:call, from}, _command, _data), do: not_supported(from)
+
+  def syncing(type, event, _data), do: ignore_event(:syncing, type, event)
 
   defp not_supported(from), do: {:keep_state_and_data, [{:reply, from, {:error, :not_supported}}]}
 

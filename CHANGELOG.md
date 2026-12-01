@@ -177,6 +177,9 @@ invalid CBOR.
 - Fix `Xander.Transaction` taking data that the node sent before a transaction as
 the reply to that transaction. It now closes the connection and connects again.
 
+- Fix `Xander.ChainSync` crashing on a cast or another event that it does not
+expect. The event is ignored.
+
 - Fix the recent points of `Xander.ChainSync` after a rollback to a point that has
 the same slot as a point of another fork.
 

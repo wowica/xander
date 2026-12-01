@@ -887,6 +887,33 @@ defmodule Xander.ChainSyncTest do
     end
   end
 
+  describe "an event that has no meaning for the process" do
+    test "is ignored in each state" do
+      data = queued_data()
+
+      for state <- [:disconnected, :connected, :catching_up, :syncing],
+          {type, event} <- [
+            {:cast, :x},
+            {:info, :x},
+            {:timeout, :x},
+            {{:timeout, :partial_message}, make_ref()},
+            {:internal, :x}
+          ] do
+        assert apply(ChainSync, state, [type, event, data]) == :keep_state_and_data
+      end
+    end
+
+    @tag capture_log: true
+    test "does not stop a process that is disconnected" do
+      {:ok, pid} = start_syncing_from({:points, [block_point(1)]})
+      :gen_statem.cast(pid, :x)
+      send(pid, :x)
+      assert {:disconnected, %ChainSync{}} = :sys.get_state(pid)
+      assert :gen_statem.call(pid, :x) == {:error, :disconnected}
+      GenServer.stop(pid)
+    end
+  end
+
   describe "catching_up/3 :find_intersection" do
     test "closes the socket and schedules a retry when the intersection is not found" do
       socket = {:test_response, build_intersect_not_found_response()}
