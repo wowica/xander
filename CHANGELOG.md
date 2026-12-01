@@ -122,6 +122,8 @@ Other fixes to how messages from the node are read:
   disconnected.
   - A message that can't be decoded stops the process with
   `{:invalid_message, reason}`, instead of crashing or waiting for more data.
+- Fix `Xander.Messages` corrupting messages with a payload above 65,535 bytes. They
+are split into several multiplexer segments.
 
 - Fix `Xander.ChainSync` accepting Babbage and Conway block headers with the
 wrong number of header body fields. A malformed header could give the wrong

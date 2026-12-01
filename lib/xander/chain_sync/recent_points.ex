@@ -29,8 +29,7 @@ defmodule Xander.ChainSync.RecentPoints do
   # From 20 on, each offset is at most 10% larger than the one before it, so
   # the rollback is at most 10% deeper than necessary, counted in points.
   # These are at most 88 points, so msgFindIntersect has less than 4,000
-  # bytes. It must fit in one multiplexer segment (65,535 bytes), because
-  # Xander.Messages does not split messages.
+  # bytes. It fits in one multiplexer segment (65,535 bytes).
   @intersect_offsets Enum.to_list(0..9) ++
                        for(doubling <- 0..7, n <- 10..19, do: Bitwise.bsl(n, doubling))
 

@@ -48,7 +48,7 @@ defmodule Xander.Messages do
   """
   def msg_acquire do
     payload = CBOR.encode(@message_acquire)
-    header(@mini_protocols.local_state_query, payload) <> payload
+    frame(@mini_protocols.local_state_query, payload)
   end
 
   @doc """
@@ -64,7 +64,7 @@ defmodule Xander.Messages do
   """
   def msg_release do
     payload = CBOR.encode(@message_release)
-    header(@mini_protocols.local_state_query, payload) <> payload
+    frame(@mini_protocols.local_state_query, payload)
   end
 
   @doc """
@@ -84,7 +84,7 @@ defmodule Xander.Messages do
     payload = build_query(@get_current_era)
     bitstring_payload = CBOR.encode(payload)
 
-    header(@mini_protocols.local_state_query, bitstring_payload) <> bitstring_payload
+    frame(@mini_protocols.local_state_query, bitstring_payload)
   end
 
   @doc """
@@ -104,7 +104,7 @@ defmodule Xander.Messages do
     payload = build_query(@get_current_block_height)
     bitstring_payload = CBOR.encode(payload)
 
-    header(@mini_protocols.local_state_query, bitstring_payload) <> bitstring_payload
+    frame(@mini_protocols.local_state_query, bitstring_payload)
   end
 
   @doc """
@@ -123,7 +123,7 @@ defmodule Xander.Messages do
     payload = build_query(@get_epoch_number)
     bitstring_payload = CBOR.encode(payload)
 
-    header(@mini_protocols.local_state_query, bitstring_payload) <> bitstring_payload
+    frame(@mini_protocols.local_state_query, bitstring_payload)
   end
 
   @doc """
@@ -144,7 +144,7 @@ defmodule Xander.Messages do
     payload = build_query(@get_current_tip)
     bitstring_payload = CBOR.encode(payload)
 
-    header(@mini_protocols.local_state_query, bitstring_payload) <> bitstring_payload
+    frame(@mini_protocols.local_state_query, bitstring_payload)
   end
 
   @spec transaction(binary()) :: binary()
@@ -155,12 +155,12 @@ defmodule Xander.Messages do
       |> build_transaction()
       |> CBOR.encode()
 
-    header(@mini_protocols.local_tx_submission, bitstring_payload) <> bitstring_payload
+    frame(@mini_protocols.local_tx_submission, bitstring_payload)
   end
 
   def next_request() do
     bitstring_payload = CBOR.encode(@msg_next_request)
-    header(@mini_protocols.chain_sync, bitstring_payload) <> bitstring_payload
+    frame(@mini_protocols.chain_sync, bitstring_payload)
   end
 
   # Must be called second on ChainSync
@@ -189,7 +189,7 @@ defmodule Xander.Messages do
     points = Enum.map(points, &encode_point/1)
     bitstring_payload = CBOR.encode([@msg_find_intersection, points])
 
-    header(@mini_protocols.chain_sync, bitstring_payload) <> bitstring_payload
+    frame(@mini_protocols.chain_sync, bitstring_payload)
   end
 
   # The empty point is the start of the chain.
@@ -205,13 +205,24 @@ defmodule Xander.Messages do
     [@message_submit_tx, [@conway_era, %CBOR.Tag{tag: @encoded_cbor_tag, value: tag}]]
   end
 
+  # The payload size of a multiplexer segment has 16 bits.
+  @max_segment_size 65_535
+
+  # Splits the payload into multiplexer segments.
+  defp frame(mini_protocol_id, <<segment::binary-size(@max_segment_size), rest::binary>>)
+       when rest != <<>>,
+       do: segment(mini_protocol_id, segment) <> frame(mini_protocol_id, rest)
+
+  defp frame(mini_protocol_id, payload), do: segment(mini_protocol_id, payload)
+
   # middle 16 bits are: 1 bit == 0 for initiator and 15 bits for the mini protocol ID
-  defp header(mini_protocol_id, payload),
+  defp segment(mini_protocol_id, payload),
     do: <<
       header_timestamp()::big-32,
       0::1,
       mini_protocol_id::15,
-      byte_size(payload)::big-16
+      byte_size(payload)::big-16,
+      payload::binary
     >>
 
   # Returns the lower 32 bits of the system's monotonic time in microseconds
