@@ -76,11 +76,12 @@ defmodule Xander.ChainSync do
   alias Xander.ChainSync.Intersection
   alias Xander.ChainSync.Ledger
   alias Xander.ChainSync.Ledger.IntersectionTarget
-  alias Xander.ChainSync.MessageBuffer
   alias Xander.ChainSync.RecentPoints
+  alias Xander.ChainSync.Response
   alias Xander.ChainSync.Response.AwaitReply
   alias Xander.ChainSync.Response.RollBackward
   alias Xander.ChainSync.Response.RollForward
+  alias Xander.MessageBuffer
   alias Xander.Transport
 
   # Investigate possibly extracting Handshake into a separate state machine.
@@ -536,7 +537,7 @@ defmodule Xander.ChainSync do
   # Handles the first message in the buffer, if it is complete. Returns
   # {:incomplete, data} if it is not, or the result of handle_message/2.
   defp handle_buffered_message(%__MODULE__{} = data) do
-    case MessageBuffer.next_message(data.buffer) do
+    case MessageBuffer.next_message(data.buffer, &Response.decode_message/1) do
       {:incomplete, buffer} -> {:incomplete, %__MODULE__{data | buffer: buffer}}
       {:ok, message, buffer} -> handle_message(message, %__MODULE__{data | buffer: buffer})
       {:error, reason} -> {:error, {:invalid_message, reason}, data}

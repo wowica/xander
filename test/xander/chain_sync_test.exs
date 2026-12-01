@@ -4,9 +4,9 @@ defmodule Xander.ChainSyncTest do
   import ExUnit.CaptureLog
 
   alias Xander.ChainSync
-  alias Xander.ChainSync.MessageBuffer
   alias Xander.ChainSync.RecentPoints
   alias Xander.ChainSync.Response.RollForward
+  alias Xander.MessageBuffer
   alias Xander.Transport
 
   @encoded_cbor_data_tag 24

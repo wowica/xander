@@ -1,6 +1,6 @@
 defmodule Xander.ChainSync.Intersection do
   alias Xander.Messages
-  alias Xander.ChainSync.MessageBuffer
+  alias Xander.MessageBuffer
   alias Xander.ChainSync.Response
   alias Xander.Transport
   alias Xander.ChainSync.Response.RollBackward
@@ -95,7 +95,7 @@ defmodule Xander.ChainSync.Intersection do
   # Reads from the socket until a complete message arrives. All the reads
   # share the same deadline.
   defp recv_message(transport, socket, buffer, deadline) do
-    case MessageBuffer.next_message(buffer) do
+    case MessageBuffer.next_message(buffer, &Response.decode_message/1) do
       {:ok, message, _buffer} ->
         {:ok, message}
 
