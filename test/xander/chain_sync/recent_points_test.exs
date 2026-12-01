@@ -1,6 +1,7 @@
 defmodule Xander.ChainSync.RecentPointsTest do
   use ExUnit.Case, async: true
 
+  alias Xander.CBOR
   alias Xander.ChainSync.RecentPoints
   alias Xander.Messages
 

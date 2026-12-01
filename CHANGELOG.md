@@ -42,12 +42,22 @@ the older ones are sent.
 message for 30 seconds, for example on a connection that is half open. There is
 no timeout when no part of a message has arrived, because at the tip it is
 normal to wait for a block. Connecting to the node has a timeout of 10 seconds.
-- `Xander.CBOR`, an implementation of CBOR as specified by RFC 8949. ChainSync,
-the handshake and the replies to `Xander.Transaction` are decoded with it, because
-it tells invalid bytes from incomplete ones. The rest, and all the encoding, still
-use the `cbor` package.
+- `Xander.CBOR`, an implementation of CBOR as specified by RFC 8949, with optional
+deterministic encoding and strict validity checks. It tells invalid bytes from
+incomplete ones. Input that is nested more than 131,072 levels deep is not decoded,
+and text that is not valid UTF-8, maps with keys that encode to the same bytes, and a
+`DateTime` with a year outside of -9999..9999 are not encoded.
 - `:max_in_flight` option for `Xander.ChainSync`, the number of msgRequestNext
 pipelined to the node (default 1).
+- `:max_message_size` option for `Xander.ChainSync`, the size in bytes of the largest
+message that is accepted from the node, or `:infinity` (default 1,048,576, that is
+1 MiB). When a message is larger, the process stops with
+`{:invalid_message, :message_too_large}`, also while it finds the intersection. The
+Constitution limits the body and the header of a block to 127,880 bytes, but a private
+network with larger blocks needs a higher value. It is not a hard limit on memory,
+because decoding a message can use several hundred times its size. An application
+that had a `:max_message_size` of its own in the initial state of its client no longer
+gets it.
 - `Xander.Messages.find_intersection/1`, which builds a msgFindIntersect with
 several points, and `Xander.ChainSync.Intersection.find_intersection/3`,
 which sends it.
@@ -115,6 +125,33 @@ transport-specific logic.
 - Refactored `Xander.Transaction` to use the new `Xander.Transport` module.
 
 - Refactored `Xander.ChainSync` to use the new `Xander.Transport` module.
+
+- Elixir 1.18 or later is required.
+
+- A reply to the handshake of more than 65,536 bytes is not decoded.
+`Xander.Handshake.propose/4` returns `{:error, :message_too_large}`, and
+`Xander.ChainSync`, `Xander.Query` and `Xander.Transaction` connect again after 5
+seconds.
+
+- Replaced the `cbor` dependency with `Xander.CBOR`. In the reason of a rejected
+transaction, and in the result of a query, byte strings, tags, simple values,
+infinities and NaN are now `%Xander.CBOR.Tag{}` structs instead of `%CBOR.Tag{}`.
+Their fields are the same. An application that uses the `cbor` package itself must
+add it to its own dependencies.
+
+- The results of `Xander.Query` and the IDs of `Xander.Transaction.Hash.get_id/1`
+change for some unusual or invalid CBOR, which is not in the replies to the queries
+of this library or in valid transactions. Dates and times alone in tag 0, invalid
+URIs in tag 32 and bignums that are not a byte string are tags instead of `Date`,
+`Time`, `URI` and integers, URIs have no `:authority`, and tag 0 with a year outside
+of -9999..9999 in UTC is a tag instead of a `DateTime`. Tags with other invalid content
+are no longer an error. Simple values below 32 in two bytes, bignums of more than
+131,072 bytes and nesting of more than 131,072 levels are errors.
+
+- When a reply to `Xander.Query` is incomplete or not valid CBOR, or has more bytes
+after it, the process closes the connection and connects again at once. The caller
+gets `{:error, :parse_failed}`, as before, and the callers that wait get
+`{:error, :disconnected}`, because the next bytes could be the reply to another query.
 
 ### Fixed
 
@@ -223,6 +260,18 @@ fails. It now closes the socket and connects again after 5 seconds, like
 
 - Fix `Xander.ChainSync` passing its internal struct instead of the client
 state to `handle_block/2` while catching up to the tip.
+
+- Fix `Xander.Query` crashing on a reply with bytes after it, on some invalid CBOR,
+and on messages of a socket that is closed already.
+
+- Fix `Xander.Query` giving a caller the result of the query of another caller, or
+failing each query from then on, after a reply that was incomplete.
+
+- Fix `Xander.Transaction.Hash.get_id/1`, and the transaction ID returned by
+`Xander.Transaction.send/2`, for a transaction body that does not encode back to
+the same bytes after decoding, such as a body with items of indefinite length, or a
+map with more than 32 keys. The ID is now the hash of the body as it is serialized
+in the transaction.
 
 - Fix reading multiplexer messages on `Xander.Util.plex/1`. This fix properly
 accounts for the Mode bit in the multiplexer which fixes the reading of

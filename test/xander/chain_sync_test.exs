@@ -3,6 +3,7 @@ defmodule Xander.ChainSyncTest do
 
   import ExUnit.CaptureLog
 
+  alias Xander.CBOR
   alias Xander.ChainSync
   alias Xander.ChainSync.RecentPoints
   alias Xander.ChainSync.Response.RollForward
@@ -603,6 +604,16 @@ defmodule Xander.ChainSyncTest do
     # Starts a process that syncs from block 0, and gives the socket of the
     # node that it connects to. The handshake and the intersection are done.
     defp start_with_node(opts) do
+      {pid, node, _listener} = start_and_accept([sync_from: block_point(0)] ++ opts)
+      :ok = :gen_tcp.send(node, build_handshake_accept_response())
+      assert find_intersect_points(receive_message(node)) == [block_point(0)]
+      :ok = :gen_tcp.send(node, build_intersect_found_at(block_point(0)))
+      {pid, node}
+    end
+
+    # Starts a process, and gives the socket of the node that it connects to, which
+    # received the proposal of the handshake.
+    defp start_and_accept(opts) do
       # A path in the build directory can be too long for a Unix socket.
       name = "xander-#{Base.url_encode64(:crypto.strong_rand_bytes(6))}.socket"
       path = Xander.TestSocket.path(name)
@@ -611,8 +622,7 @@ defmodule Xander.ChainSyncTest do
       {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ifaddr: {:local, path}])
 
       opts =
-        [network: :mainnet, path: path, port: 0, type: :socket, sync_from: block_point(0)] ++
-          opts ++ [test_pid: self()]
+        [network: :mainnet, path: path, port: 0, type: :socket] ++ opts ++ [test_pid: self()]
 
       pid =
         start_supervised!(%{
@@ -623,10 +633,7 @@ defmodule Xander.ChainSyncTest do
 
       {:ok, node} = :gen_tcp.accept(listener, 5_000)
       _proposal = receive_message(node)
-      :ok = :gen_tcp.send(node, build_handshake_accept_response())
-      assert find_intersect_points(receive_message(node)) == [block_point(0)]
-      :ok = :gen_tcp.send(node, build_intersect_found_at(block_point(0)))
-      {pid, node}
+      {pid, node, listener}
     end
 
     # The payload of the next message that the node receives.
@@ -667,6 +674,49 @@ defmodule Xander.ChainSyncTest do
         end)
 
       assert log =~ "max_in_flight must be a positive integer"
+    end
+
+    test "ignores start when max_message_size is not a positive integer or :infinity" do
+      for max_message_size <- [0, -1, 1.5, "1", nil, :foo] do
+        log =
+          capture_log(fn ->
+            assert :ignore ==
+                     ChainSync.start_link(TestHandler,
+                       network: :preview,
+                       path: "/tmp/test.socket",
+                       port: 0,
+                       type: :socket,
+                       max_message_size: max_message_size
+                     )
+          end)
+
+        assert log =~
+                 "max_message_size must be a positive integer or :infinity, got: " <>
+                   inspect(max_message_size)
+      end
+    end
+
+    @tag capture_log: true
+    test "does not give the options to the client" do
+      for {opts, max_message_size} <- [
+            {[], 1_048_576},
+            {[max_message_size: 1], 1},
+            {[max_message_size: 1_048_577], 1_048_577},
+            {[max_message_size: :infinity], :infinity},
+            {[max_message_size: 2, max_message_size: 1], 2}
+          ] do
+        {:ok, pid} =
+          ChainSync.start_link(
+            TestHandler,
+            [network: :preview, path: "/tmp/nonexistent.socket", port: 0, type: :socket] ++
+              opts ++ [max_in_flight: 2, sync_from: :conway, test_pid: self(), other: 1]
+          )
+
+        assert {:disconnected, %ChainSync{} = data} = :sys.get_state(pid)
+        assert data.max_message_size == max_message_size
+        assert data.state == [test_pid: self(), other: 1]
+        GenServer.stop(pid)
+      end
     end
 
     @tag capture_log: true
@@ -726,6 +776,12 @@ defmodule Xander.ChainSyncTest do
           {:ok, chunk}
       end
     end
+  end
+
+  defmodule ClosingQueuedClient do
+    defdelegate send(socket, data), to: QueuedRecvClient
+    defdelegate recv(socket, length, timeout), to: QueuedRecvClient
+    defdelegate close(socket), to: Xander.ChainSyncTest.RecordingCloseClient
   end
 
   # Acts as a node: replies to the handshake and msgFindIntersect with the
@@ -889,6 +945,61 @@ defmodule Xander.ChainSyncTest do
                 [{:state_timeout, 5_000, :retry_connect}]} = result
 
         assert log =~ "Error establishing handshake"
+      end
+    end
+  end
+
+  describe "connected/3 and a reply to the handshake that is too large" do
+    # A refusal that has a text of the given size.
+    defp refusal(text_size),
+      do: CBOR.encode([2, [2, 32784, :binary.copy("x", text_size)]])
+
+    test "logs, closes the socket and connects again" do
+      reply = refusal(65_536 - 9)
+      assert byte_size(reply) > 65_536
+
+      for size <- [nil, 9_216],
+          payload <- [reply, binary_part(refusal(100_000), 0, 65_537)] do
+        Process.put(:queued_recv, segments(payload))
+        Process.put(:recv_chunk_size, size)
+        recent_points = RecentPoints.new([block_point(3)])
+        data = queued_data()
+
+        data = %ChainSync{
+          data
+          | network: :mainnet,
+            recent_points: recent_points,
+            transport: %Transport{data.transport | client: ClosingQueuedClient}
+        }
+
+        socket = data.socket
+        {result, log} = with_log(fn -> ChainSync.connected(:internal, :establish, data) end)
+
+        assert {:next_state, :disconnected, %ChainSync{socket: nil} = data,
+                [{:state_timeout, 5_000, :retry_connect}]} = result
+
+        assert data.recent_points == recent_points
+        assert log =~ "Error establishing handshake: :message_too_large"
+        assert_received {:closed, ^socket}
+      end
+    end
+
+    # The limit of the handshake is not the one of :max_message_size.
+    test "does not depend on :max_message_size" do
+      for max_message_size <- [1, :infinity] do
+        data = %ChainSync{queued_data() | network: :mainnet, max_message_size: max_message_size}
+        Process.put(:recv_chunk_size, nil)
+
+        Process.put(:queued_recv, build_handshake_accept_response())
+
+        assert {:next_state, :catching_up, _, _} =
+                 ChainSync.connected(:internal, :establish, data)
+
+        Process.put(:queued_recv, segments(refusal(65_536)))
+
+        {result, log} = with_log(fn -> ChainSync.connected(:internal, :establish, data) end)
+        assert {:next_state, :disconnected, %ChainSync{}, _actions} = result
+        assert log =~ "Error establishing handshake: :message_too_large"
       end
     end
   end
@@ -2296,7 +2407,7 @@ defmodule Xander.ChainSyncTest do
                ChainSync.syncing(:info, tcp(data, bytes), data)
 
       assert effects() == [{:block, 1}, :closed]
-      assert data.buffer == %MessageBuffer{}
+      assert data.buffer == MessageBuffer.new(1_048_576)
       assert RecentPoints.newest(data.recent_points) == block_point(1)
     end
 
@@ -2315,7 +2426,7 @@ defmodule Xander.ChainSyncTest do
                ChainSync.syncing(:info, {:next_message, data.socket}, data)
 
       assert effects() == [{:rollback, block_slot(0)}, :closed]
-      assert data.buffer == %MessageBuffer{}
+      assert data.buffer == MessageBuffer.new(1_048_576)
       assert RecentPoints.newest(data.recent_points) == block_point(0)
     end
 
@@ -2363,7 +2474,7 @@ defmodule Xander.ChainSyncTest do
                    ChainSync.syncing(:info, {:next_message, data.socket}, data)
 
           assert effects() == [:closed]
-          assert data.buffer == %MessageBuffer{}
+          assert data.buffer == MessageBuffer.new(1_048_576)
           assert RecentPoints.newest(data.recent_points) == block_point(1)
         end)
 
@@ -2453,7 +2564,7 @@ defmodule Xander.ChainSyncTest do
               [{:state_timeout, 5_000, :retry_connect}]} =
                ChainSync.syncing(:info, {:tcp_closed, data.socket}, data)
 
-      assert data.buffer == %MessageBuffer{}
+      assert data.buffer == MessageBuffer.new(1_048_576)
       assert RecentPoints.newest(data.recent_points) == block_point(1)
       assert :keep_state_and_data = ChainSync.disconnected(:info, stale, data)
       assert effects() == []
@@ -2766,7 +2877,7 @@ defmodule Xander.ChainSyncTest do
       assert {:next_state, :disconnected, %ChainSync{partial_message_ref: nil} = disconnected,
               [{:state_timeout, 5_000, :retry_connect}]} = result
 
-      assert disconnected.buffer == %MessageBuffer{}
+      assert disconnected.buffer == MessageBuffer.new(1_048_576)
       assert disconnected.recent_points == data.recent_points
       assert log =~ "did not send the rest of a message"
       assert_received {:closed, ^socket}
@@ -3325,6 +3436,460 @@ defmodule Xander.ChainSyncTest do
       assert count < block_count
 
       :ok = :gen_statem.stop(pid)
+    end
+  end
+
+  # The payload of a msgRollForward, of exactly the given number of bytes. The block has
+  # a byte string in the place of the witnesses.
+  defp block_message(block_number, size) do
+    padding = size - byte_size(padded_block_message(block_number, size)) + size
+    message = padded_block_message(block_number, padding)
+    assert byte_size(message) == size
+    message
+  end
+
+  # The byte strings have a length of 4 bytes, so that the size of the message depends
+  # only on the size of the padding.
+  defp padded_block_message(block_number, padding) do
+    header = CBOR.encode(block_header(block_number, 4))
+
+    block =
+      <<0x82, 7, 0x85, header::binary, 0x80, 0x5A, padding::32,
+        :binary.copy(<<0>>, padding)::binary, 0xA0, 0x80>>
+
+    tip = CBOR.encode([[150_000_000, %CBOR.Tag{tag: :bytes, value: <<2::256>>}], 100])
+
+    <<0x83, 2, 0xD8, @encoded_cbor_data_tag, 0x5A, byte_size(block)::32, block::binary,
+      tip::binary>>
+  end
+
+  # The payload of a valid reply to msgFindIntersect, of exactly the given number of
+  # bytes. The hash of the tip is an indefinite-length byte string that has empty chunks.
+  defp large_intersect_reply(items, size) do
+    reply = fn chunks ->
+      hash = <<0x5F, :binary.copy(<<0x40>>, chunks)::binary, 0x58, 32, 2::256, 0xFF>>
+      items = Enum.map_join(items, &CBOR.encode/1)
+      <<0x9F, items::binary, 0x82, 0x82, 0x18, 200, hash::binary, 10, 0xFF>>
+    end
+
+    message = reply.(size - byte_size(reply.(0)))
+    assert byte_size(message) == size
+    message
+  end
+
+  defp intersect_found({slot, _hash} = point),
+    do: [5, [slot, %CBOR.Tag{tag: :bytes, value: point_bytes(point)}]]
+
+  # The segments of a payload, as a node sends them.
+  defp segments(payload),
+    do: payload |> chunk_binary(12_288) |> Enum.map_join(&wrap_in_multiplexer(&1, 5))
+
+  defp too_large_log(limit) do
+    "Stopping chain sync, could not handle message: {:invalid_message, :message_too_large}. " <>
+      "The limit set by :max_message_size is #{limit} bytes"
+  end
+
+  describe "a message that is too large, in a running process" do
+    # Runs the function, which makes the process stop, and returns the reason and the
+    # log.
+    defp stop_reason(pid, fun) do
+      ref = Process.monitor(pid)
+
+      with_log(fn ->
+        fun.()
+        assert_receive {:DOWN, ^ref, :process, ^pid, reason}, 10_000
+        reason
+      end)
+    end
+
+    defp assert_too_large(pid, node, listener, limit, message) do
+      {reason, log} =
+        stop_reason(pid, fn ->
+          # The process can close the connection before it reads all the bytes.
+          _ = :gen_tcp.send(node, segments(message))
+        end)
+
+      assert reason == {:invalid_message, :message_too_large}
+      assert log =~ too_large_log(limit)
+      assert read_until_closed(node) in [:closed, :econnreset]
+      assert {:error, :timeout} = :gen_tcp.accept(listener, 50)
+      # The supervisor can still have the process that stopped.
+      _ = stop_supervised(ChainSync)
+    end
+
+    defp read_until_closed(node) do
+      case :gen_tcp.recv(node, 0, 5_000) do
+        {:ok, _bytes} -> read_until_closed(node)
+        {:error, reason} -> reason
+      end
+    end
+
+    # Starts a process that finds the intersection at block 0 and gets the first
+    # rollback.
+    defp start_syncing(opts) do
+      {pid, node, listener} = start_and_accept([sync_from: block_point(0)] ++ opts)
+      :ok = :gen_tcp.send(node, build_handshake_accept_response())
+      _find_intersect = receive_message(node)
+      :ok = :gen_tcp.send(node, build_intersect_found_at(block_point(0)))
+      :ok = :gen_tcp.send(node, build_roll_backward_to(block_point(0)))
+      {pid, node, listener}
+    end
+
+    defp assert_block(node, message, block_number) do
+      :ok = :gen_tcp.send(node, segments(message))
+      assert_receive {:block_received, %{block_number: ^block_number}}, 10_000
+    end
+
+    test "stops it while syncing, and the default limit is 1,048,576 bytes" do
+      {pid, node, listener} = start_syncing([])
+
+      assert_block(node, block_message(1, 1_048_575), 1)
+      assert_block(node, block_message(2, 1_048_576), 2)
+      assert_too_large(pid, node, listener, 1_048_576, block_message(3, 1_048_577))
+      refute_received {:block_received, _}
+    end
+
+    test "stops it when the message is not complete" do
+      {pid, node, listener} = start_syncing(max_message_size: 20_000)
+      part = binary_part(block_message(1, 100_000), 0, 20_001)
+      assert_too_large(pid, node, listener, 20_000, part)
+      refute_received {:block_received, _}
+    end
+
+    test "stops it with a lower limit, and not with a higher one or :infinity" do
+      {pid, node, listener} = start_syncing(max_message_size: 1_048_575)
+      assert_block(node, block_message(1, 1_048_575), 1)
+      assert_too_large(pid, node, listener, 1_048_575, block_message(2, 1_048_576))
+      refute_received {:block_received, _}
+
+      for limit <- [1_048_577, 3_000_000, :infinity] do
+        {pid, node, _listener} = start_syncing(max_message_size: limit)
+        assert_block(node, block_message(1, 1_048_577), 1)
+        assert {:syncing, %ChainSync{max_message_size: ^limit}} = :sys.get_state(pid)
+        :ok = stop_supervised(ChainSync)
+      end
+    end
+
+    test "stops it when it reads the tip of the node" do
+      for {opts, limit, message} <- [
+            {[max_message_size: 20_000], 20_000, large_intersect_reply([6], 20_001)},
+            {[], 1_048_576, <<0x82, 6, 0x5A, 5_000_000::32, 0::size(1_048_570)-unit(8)>>}
+          ] do
+        {pid, node, listener} = start_and_accept(opts)
+        :ok = :gen_tcp.send(node, build_handshake_accept_response())
+        _find_intersect = receive_message(node)
+        assert_too_large(pid, node, listener, limit, message)
+      end
+    end
+
+    test "stops it when it finds the intersection" do
+      for sync_from <- [block_point(0), {:points, [block_point(1), block_point(0)]}] do
+        {pid, node, listener} = start_and_accept(sync_from: sync_from, max_message_size: 20_000)
+        :ok = :gen_tcp.send(node, build_handshake_accept_response())
+        _find_intersect = receive_message(node)
+        message = large_intersect_reply(intersect_found(block_point(0)), 20_001)
+        assert_too_large(pid, node, listener, 20_000, message)
+      end
+    end
+
+    test "is not a reply of the size of the limit" do
+      {_pid, node, _listener} = start_and_accept(max_message_size: 20_000)
+      :ok = :gen_tcp.send(node, build_handshake_accept_response())
+      _find_intersect = receive_message(node)
+      :ok = :gen_tcp.send(node, segments(large_intersect_reply([6], 20_000)))
+
+      tip = {200, Base.encode16(<<2::256>>, case: :lower)}
+      assert find_intersect_points(receive_message(node)) == [tip]
+      :ok = :gen_tcp.send(node, segments(large_intersect_reply(intersect_found(tip), 20_000)))
+      assert receive_message(node) == next_request()
+    end
+
+    test "is not many blocks in flight that together are larger than the limit" do
+      {pid, node, _listener} = start_syncing(max_message_size: 20_000, max_in_flight: 10)
+
+      blocks = for n <- 1..10, do: block_message(n, 20_000 - rem(n, 3))
+      :ok = :gen_tcp.send(node, blocks |> Enum.join() |> segments())
+
+      for n <- 1..10, do: assert_receive({:block_received, %{block_number: ^n}}, 5_000)
+      assert {:syncing, %ChainSync{}} = :sys.get_state(pid)
+    end
+  end
+
+  describe "a message that is too large" do
+    @limit 10_000
+    @too_large {:invalid_message, :message_too_large}
+
+    defp limited_data(client_module \\ CountingHandler),
+      do: %ChainSync{queued_data(client_module) | max_message_size: @limit}
+
+    # The handling of a reply to msgFindIntersect.
+    defp find_intersection_with_reply(%ChainSync{} = data, reply, read_size) do
+      Process.put(:queued_recv, reply)
+      Process.put(:recv_chunk_size, read_size)
+      data = %ChainSync{with_client(data, ClosingQueuedClient) | socket: make_ref()}
+      result = with_log(fn -> ChainSync.catching_up(:internal, :find_intersection, data) end)
+      Process.delete(:recv_chunk_size)
+      socket = data.socket
+      assert_received {:closed, ^socket}
+      result
+    end
+
+    defp assert_stops_at_reply(data, message) do
+      for read_size <- [nil, 1_460] do
+        assert {{:stop, @too_large, %ChainSync{socket: nil}}, log} =
+                 find_intersection_with_reply(data, segments(message), read_size)
+
+        assert log =~ too_large_log(@limit)
+      end
+    end
+
+    test "stops the process at a complete message in one read, after the ones before it" do
+      for {message, rest} <- [
+            {block_message(2, @limit + 1), <<>>},
+            {block_message(2, @limit + 1), block_message(3, 200)},
+            {binary_part(block_message(2, @limit + 5), 0, @limit + 1), <<>>}
+          ] do
+        bytes = segments(block_message(1, @limit) <> message <> rest)
+
+        data = with_client(pipelined_data(3), ClosingQueuedClient)
+
+        data =
+          read(
+            %ChainSync{data | max_message_size: @limit, buffer: MessageBuffer.new(@limit)},
+            bytes
+          )
+
+        assert effects() == [{:block, 1}, :request, :next_message]
+
+        {result, log} =
+          with_log(fn -> ChainSync.syncing(:info, {:next_message, data.socket}, data) end)
+
+        assert {:stop, @too_large, %ChainSync{socket: nil}} = result
+        assert log =~ too_large_log(@limit)
+        assert effects() == [:closed]
+      end
+    end
+
+    test "logs the limit only for this error" do
+      for payload <- [CBOR.encode([99]), <<0xFF>>] do
+        {{:stop, _reason, _data}, log} =
+          with_log(fn ->
+            data = queued_data()
+            ChainSync.syncing(:info, tcp(data, wrap_in_multiplexer(payload, 5)), data)
+          end)
+
+        assert log =~ "Stopping chain sync"
+        refute log =~ "max_message_size"
+      end
+    end
+
+    test "stops the process at the reply with the tip" do
+      for complete? <- [true, false] do
+        data = %ChainSync{limited_data() | in_flight: 0}
+        message = large_intersect_reply([6], @limit + 100)
+        message = if complete?, do: message, else: binary_part(message, 0, @limit + 1)
+        assert_stops_at_reply(data, message)
+      end
+    end
+
+    test "stops the process at the reply to msgFindIntersect, also when it resumes" do
+      start_point = %ChainSync{limited_data() | sync_from: block_point(0)}
+
+      before_first_event = %ChainSync{
+        start_point
+        | recent_points: RecentPoints.new([block_point(0)])
+      }
+
+      data = %ChainSync{sync_and_disconnect(3) | max_message_size: @limit}
+      assert data.event_passed? and data.intersection_found?
+
+      checkpoint = %ChainSync{
+        limited_data()
+        | sync_from: {:points, []},
+          recent_points: RecentPoints.new([block_point(2), block_point(1)])
+      }
+
+      retried = %ChainSync{data | not_found_replies: 59}
+
+      for data <- [start_point, before_first_event, data, checkpoint, retried],
+          items <- [intersect_found(block_point(0)), [6]] do
+        assert_stops_at_reply(data, large_intersect_reply(items, @limit + 1))
+
+        part = binary_part(large_intersect_reply(items, @limit * 2), 0, @limit + 1)
+        assert_stops_at_reply(data, part)
+      end
+    end
+
+    test "is the only reply to msgFindIntersect that stops the process" do
+      payloads = [CBOR.encode([2, 1, 1]), CBOR.encode([1]), <<0xFF>>, CBOR.encode([99])]
+      resuming = %ChainSync{sync_and_disconnect(2) | max_message_size: @limit}
+      start_point = %ChainSync{limited_data() | sync_from: block_point(0), in_flight: 0}
+      tip = %ChainSync{start_point | sync_from: nil}
+
+      for payload <- [binary_part(large_intersect_reply([6], 200), 0, 100) | payloads],
+          {data, log_message} <- [
+            {resuming, "Find intersection failed: "},
+            {start_point, "Find intersection failed: "},
+            {tip, "Find intersection failed: :error_finding_initial_intersection"}
+          ] do
+        {result, log} =
+          find_intersection_with_reply(data, wrap_in_multiplexer(payload, 5), nil)
+
+        assert {:next_state, :disconnected, %ChainSync{socket: nil} = disconnected,
+                [{:state_timeout, 5_000, :retry_connect}]} = result
+
+        assert disconnected.recent_points == data.recent_points
+        assert disconnected.not_found_replies == 0
+        assert log =~ log_message
+      end
+    end
+
+    test "is found with the same limit in each state, also after a reconnect" do
+      assert %ChainSync{}.max_message_size == 1_048_576
+      assert %ChainSync{}.buffer == MessageBuffer.new(1_048_576)
+
+      for limit <- [@limit, 2_000_000, :infinity] do
+        data = %ChainSync{
+          limited_data()
+          | socket: nil,
+            in_flight: 0,
+            network: :mainnet,
+            sync_from: block_point(0),
+            max_message_size: limit
+        }
+
+        empty = MessageBuffer.new(limit)
+
+        data = connect_again(data, block_point(0), [build_roll_backward_to(block_point(0))])
+        assert data.buffer == empty
+        data = handle_mailbox(data)
+        assert data.buffer == empty
+        data = read(data, build_roll_forward_response(1, 4) <> <<0>>)
+
+        assert data.buffer == %MessageBuffer{
+                 empty
+                 | segments: <<0>>,
+                   payload: data.buffer.payload
+               }
+
+        flush_mailbox()
+
+        {result, _log} =
+          with_log(fn -> ChainSync.syncing(:info, {:tcp_closed, data.socket}, data) end)
+
+        assert {:next_state, :disconnected, %ChainSync{socket: nil} = data, _actions} = result
+        assert data.buffer == empty
+
+        data = connect_again(data, block_point(1), [build_roll_backward_to(block_point(1))])
+        assert data.buffer == empty
+        data = handle_mailbox(data)
+
+        if limit == :infinity do
+          data = deliver(data, [segments(block_message(2, 1_048_577))])
+          assert_received {:block_received, %{block_number: 2}}
+          assert data.max_message_size == :infinity
+        else
+          data = deliver(data, [segments(block_message(2, limit))])
+          assert_received {:block_received, %{block_number: 2}}
+          bytes = segments(block_message(3, limit + 1))
+
+          {result, log} = with_log(fn -> ChainSync.syncing(:info, tcp(data, bytes), data) end)
+          assert {:stop, @too_large, %ChainSync{socket: nil}} = result
+          assert log =~ too_large_log(limit)
+        end
+
+        flush_mailbox()
+      end
+    end
+
+    test "has the same limit after the state disconnected" do
+      data = %ChainSync{limited_data() | socket: nil, transport: test_transport()}
+
+      assert {:next_state, :connected, %ChainSync{} = data, _actions} =
+               ChainSync.disconnected(:internal, :connect, data)
+
+      assert data.buffer == MessageBuffer.new(@limit)
+    end
+
+    # The connection is not opened again.
+    test "has the same limit after the client closes the connection" do
+      data = with_client(limited_data(CloseAfterBlockHandler), RecordingCloseClient)
+      data = %ChainSync{data | state: [test_pid: self()]}
+
+      assert {:next_state, :disconnected, %ChainSync{} = data} =
+               ChainSync.syncing(:info, tcp(data, build_roll_forward_response(1, 4)), data)
+
+      assert data.buffer == MessageBuffer.new(@limit)
+    end
+  end
+
+  describe "a large block" do
+    @fixture Path.join(__DIR__, "../fixtures/preview_conway_block_2344119.cbor")
+
+    defp roll_forward(block_bytes) do
+      block = %CBOR.Tag{
+        tag: @encoded_cbor_data_tag,
+        value: %CBOR.Tag{tag: :bytes, value: block_bytes}
+      }
+
+      CBOR.encode([2, block, [[1, %CBOR.Tag{tag: :bytes, value: <<2::256>>}], 1]])
+    end
+
+    # The block that the client gets when it arrives in reads of the given size.
+    defp receive_block(payload, read_size) do
+      data = first_connection(%ChainSync{queued_data() | max_in_flight: 1})
+      flush_mailbox()
+      deliver(data, payload |> segments() |> chunk_binary(read_size))
+      assert_received {:block_received, block}
+      refute_received {:block_received, _}
+      flush_mailbox()
+      block
+    end
+
+    test "of the preview network has the same result for each size of the reads" do
+      payload = roll_forward(File.read!(@fixture))
+      expected = receive_block(payload, 1_000_000)
+      assert %{block_number: 2_344_119, transactions: [_]} = expected
+
+      for read_size <- [1_460, 9_216, 12_288] do
+        assert receive_block(payload, read_size) == expected
+      end
+    end
+
+    # The largest body, 122,880 bytes, and the largest header, 5,000 bytes, that the
+    # Constitution allows.
+    test "of the largest size that the Constitution allows is accepted by default" do
+      bytes = &%CBOR.Tag{tag: :bytes, value: &1}
+
+      transaction = fn n ->
+        %{
+          0 => [[bytes.(<<n::256>>), 0], [bytes.(<<n + 1::256>>), 1]],
+          1 => for(m <- 1..4, do: %{0 => bytes.(<<0x60, n::224>>), 1 => 1_000_000 + m}),
+          2 => 170_000
+        }
+      end
+
+      bodies = CBOR.encode(Enum.map(1..400, transaction))
+      padding = 122_880 - byte_size(bodies) - 5 - 2
+      body = <<bodies::binary, 0x5A, padding::32, 0::size(padding)-unit(8), 0xA0, 0x80>>
+      assert byte_size(body) == 122_880 and padding > 0 and padding < 100_000
+
+      header_body = [2, 40, 2, 3, 4, 5, 122_880, 7, 8, 9] |> CBOR.encode()
+      signature_size = 5_000 - 1 - byte_size(header_body) - 3
+      signature = <<0x59, signature_size::16, 0::size(signature_size)-unit(8)>>
+      header = <<0x82, header_body::binary, signature::binary>>
+      assert byte_size(header) == 5_000
+
+      payload = roll_forward(<<0x82, 7, 0x85, header::binary, body::binary>>)
+      assert byte_size(payload) in 127_880..128_000
+
+      expected = receive_block(payload, 1_000_000)
+      assert %{block_number: 2, size: 122_880, transactions: transactions} = expected
+      assert length(transactions) == 400
+
+      for read_size <- [1_460, 9_216, 12_288] do
+        assert receive_block(payload, read_size) == expected
+      end
     end
   end
 

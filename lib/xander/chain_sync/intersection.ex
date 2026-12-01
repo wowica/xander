@@ -18,20 +18,30 @@ defmodule Xander.ChainSync.Intersection do
   # is sent before msgFindIntersect. Sending msgRequestNext first is valid per
   # the protocol, but some nodes (e.g. Dingo) then ignore the read pointer set
   # by the following msgFindIntersect and only serve blocks from the tip.
-  def find_target(transport, socket, sync_from, network \\ :mainnet)
+  #
+  # A reply of the node that is larger than max_message_size gives the error
+  # {:invalid_message, :message_too_large}, here and in the functions below.
+  def find_target(
+        transport,
+        socket,
+        sync_from,
+        network \\ :mainnet,
+        max_message_size \\ :infinity
+      )
 
-  def find_target(_transport, _socket, :conway, network),
+  def find_target(_transport, _socket, :conway, network, _max_message_size),
     do: Ledger.conway_boundary_target(network)
 
-  def find_target(_transport, _socket, :babbage, network),
+  def find_target(_transport, _socket, :babbage, network, _max_message_size),
     do: Ledger.babbage_boundary_target(network)
 
-  def find_target(_transport, _socket, :alonzo, network),
+  def find_target(_transport, _socket, :alonzo, network, _max_message_size),
     do: Ledger.alonzo_boundary_target(network)
 
-  def find_target(_transport, _socket, :origin, _network), do: {:ok, Ledger.genesis_target()}
+  def find_target(_transport, _socket, :origin, _network, _max_message_size),
+    do: {:ok, Ledger.genesis_target()}
 
-  def find_target(_transport, _socket, {slot_number, block_hash}, _network)
+  def find_target(_transport, _socket, {slot_number, block_hash}, _network, _max_message_size)
       when is_integer(slot_number) and is_binary(block_hash),
       do: {:ok, Ledger.custom_point_target(slot_number, String.downcase(block_hash))}
 
@@ -42,12 +52,15 @@ defmodule Xander.ChainSync.Intersection do
   # The origin can't be used to read the tip. Dingo keeps the read pointer of the
   # first msgFindIntersect that finds a point, and ignores the read pointer of
   # the next ones, although it replies msgIntersectFound to them.
-  def find_target(transport, socket, _sync_from, _network) do
+  def find_target(transport, socket, _sync_from, _network, max_message_size) do
     with :ok <- Transport.send(transport, socket, Messages.find_intersection([@unknown_point])),
          {:ok, %IntersectNotFound{tip: tip}} <-
-           recv_message(transport, socket, MessageBuffer.new(), deadline()) do
+           recv_message(transport, socket, MessageBuffer.new(max_message_size), deadline()) do
       {:ok, tip_target(tip)}
     else
+      {:error, {:invalid_message, :message_too_large}} = error ->
+        error
+
       error ->
         reason =
           case error do
@@ -87,14 +100,24 @@ defmodule Xander.ChainSync.Intersection do
     find_intersection_before(transport, socket, points, deadline())
   end
 
-  defp deadline, do: System.monotonic_time(:millisecond) + @recv_timeout
-
-  # Public only for the tests, which can't wait until the deadline of
-  # find_intersection/3 passes.
+  # The deadline of find_intersection/3 and find_target/5.
   @doc false
-  def find_intersection_before(transport, socket, points, deadline) do
+  def deadline, do: System.monotonic_time(:millisecond) + @recv_timeout
+
+  # The same as find_intersection/3, with a deadline (the tests can't wait until
+  # the one of find_intersection/3 passes) and a limit on the size of the reply.
+  @doc false
+  def find_intersection_before(
+        transport,
+        socket,
+        points,
+        deadline,
+        max_message_size \\ :infinity
+      ) do
+    buffer = MessageBuffer.new(max_message_size)
+
     with :ok <- Transport.send(transport, socket, Messages.find_intersection(points)),
-         {:ok, message} <- recv_message(transport, socket, MessageBuffer.new(), deadline) do
+         {:ok, message} <- recv_message(transport, socket, buffer, deadline) do
       case message do
         %IntersectFound{point: point} = intersect ->
           if wire_point(point) in points do

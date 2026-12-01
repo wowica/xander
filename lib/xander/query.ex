@@ -17,6 +17,19 @@ defmodule Xander.Query do
 
   defstruct [:transport, :socket, :network, queue: :queue.new()]
 
+  # Messages of a socket that this process has closed can still be in the mailbox.
+  # The messages of the current socket are never stale.
+  defguardp is_stale(message, socket)
+            when tuple_size(message) in [2, 3] and
+                   elem(message, 0) in [
+                     :tcp,
+                     :tcp_closed,
+                     :tcp_error,
+                     :ssl,
+                     :ssl_closed,
+                     :ssl_error
+                   ] and elem(message, 1) != socket
+
   ##############
   # Public API #
   ##############
@@ -118,6 +131,10 @@ defmodule Xander.Query do
     {:keep_state, data, actions}
   end
 
+  # There is no current socket in this state, so each socket message is stale.
+  def disconnected(:info, message, %__MODULE__{}) when is_stale(message, nil),
+    do: :keep_state_and_data
+
   @doc """
   Emits events when in the `connected` state. Must transition to the
   `established_has_agency` state prior to sending queries to the node.
@@ -143,6 +160,10 @@ defmodule Xander.Query do
         {:next_state, :disconnected, data, actions}
     end
   end
+
+  def connected(:info, message, %__MODULE__{socket: socket})
+      when is_stale(message, socket),
+      do: :keep_state_and_data
 
   @doc """
   Emits events when in the `established_no_agency` state.
@@ -189,6 +210,10 @@ defmodule Xander.Query do
     actions = [{:state_timeout, 5_000, :retry_connect}]
     {:next_state, :disconnected, data, actions}
   end
+
+  def established_no_agency(:info, message, %__MODULE__{socket: socket})
+      when is_stale(message, socket),
+      do: :keep_state_and_data
 
   @doc """
   Emits events when in the `established_has_agency` state.
@@ -239,9 +264,14 @@ defmodule Xander.Query do
       {:ok, query_response} ->
         handle_query_result({:ok, query_response}, data, transport, socket)
 
-      {:error, reason} ->
+      # The reply is one complete message, so the next bytes are the next reply.
+      {:error, :invalid_cbor = reason} ->
         Logger.error("Failed to parse response: #{inspect(reason)}")
         handle_query_result({:error, :parse_failed}, data, transport, socket)
+
+      {:error, reason} ->
+        Logger.error("Failed to parse response: #{inspect(reason)}")
+        reconnect(data)
     end
   end
 
@@ -255,6 +285,29 @@ defmodule Xander.Query do
   def established_has_agency(:timeout, _event_content, data) do
     Logger.error("Query timeout")
     {:next_state, :established_no_agency, data}
+  end
+
+  def established_has_agency(:info, message, %__MODULE__{socket: socket})
+      when is_stale(message, socket),
+      do: :keep_state_and_data
+
+  # It is not known where the next reply starts, so the next bytes of the
+  # connection could be read as the reply to another query.
+  defp reconnect(%__MODULE__{transport: transport, socket: socket, queue: queue} = data) do
+    _ = Transport.close(transport, socket)
+
+    replies =
+      case :queue.to_list(queue) do
+        [] ->
+          []
+
+        [{caller, _query_name} | waiting] ->
+          [{:reply, caller, {:error, :parse_failed}}] ++
+            for {from, _query_name} <- waiting, do: {:reply, from, {:error, :disconnected}}
+      end
+
+    data = %{data | socket: nil, queue: :queue.new()}
+    {:next_state, :disconnected, data, replies ++ [{:next_event, :internal, :connect}]}
   end
 
   defp build_query_message(query_name) do

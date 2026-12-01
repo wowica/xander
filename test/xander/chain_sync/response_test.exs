@@ -3,6 +3,7 @@ defmodule Xander.ChainSync.ResponseTest do
 
   import ExUnit.CaptureLog
 
+  alias Xander.CBOR
   alias Xander.ChainSync.Response
 
   alias Xander.ChainSync.Response.{
@@ -728,6 +729,7 @@ defmodule Xander.ChainSync.ResponseLogTest do
 
   import ExUnit.CaptureLog
 
+  alias Xander.CBOR
   alias Xander.ChainSync.Response
 
   setup do
