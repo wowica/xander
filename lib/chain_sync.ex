@@ -6,6 +6,11 @@ defmodule Xander.ChainSync do
   @retry_connect_interval 5_000
   @connect_timeout 10_000
 
+  # How long the process waits for more bytes when it has only a part of a
+  # message. It waits without a limit when it has no part of a message, because
+  # at the tip it is normal that the node sends nothing until the next block.
+  @partial_message_timeout 30_000
+
   # Number of msgRequestNext sent to the node without waiting for their
   # replies. Pipelining the requests can hide the network round trip to a
   # remote node while catching up, but it made syncing from a local Dingo
@@ -115,6 +120,9 @@ defmodule Xander.ChainSync do
     # True until the first reply after the intersection is handled. That
     # reply rolls back to the intersection point.
     intersecting?: false,
+    # Identifies the current timeout for the rest of a message, if there is one.
+    # A timeout with a different reference is of an earlier message.
+    partial_message_ref: nil,
     state: []
   ]
 
@@ -541,6 +549,15 @@ defmodule Xander.ChainSync do
 
   def syncing({:call, from}, _command, _data), do: not_supported(from)
 
+  def syncing({:timeout, :partial_message}, ref, %__MODULE__{partial_message_ref: ref} = data) do
+    Logger.error(
+      "The node did not send the rest of a message in #{@partial_message_timeout} ms, " <>
+        "connecting again"
+    )
+
+    disconnect_and_retry(data)
+  end
+
   def syncing(type, event, _data), do: ignore_event(:syncing, type, event)
 
   defp not_supported(from), do: {:keep_state_and_data, [{:reply, from, {:error, :not_supported}}]}
@@ -658,7 +675,7 @@ defmodule Xander.ChainSync do
   defp transition({:ok, %__MODULE__{buffer: %MessageBuffer{payload: payload}} = data})
        when payload != <<>> do
     send(self(), {:next_message, data.socket})
-    {:next_state, :syncing, data}
+    {:next_state, :syncing, %__MODULE__{data | partial_message_ref: nil}}
   end
 
   defp transition(
@@ -667,7 +684,7 @@ defmodule Xander.ChainSync do
        when result in [:ok, :incomplete] do
     case Transport.setopts(transport, socket, active: :once) do
       :ok ->
-        {:next_state, :syncing, data}
+        wait_for_bytes(data)
 
       {:error, reason} ->
         Logger.error("Could not set the socket to active mode: #{inspect(reason)}")
@@ -699,6 +716,21 @@ defmodule Xander.ChainSync do
     disconnect_and_retry(data)
   end
 
+  # A part of a message that never becomes complete can be of a connection that
+  # is half open, or of a node that sends a wrong length. The named timeout is
+  # not cancelled by a change of state, so a new one replaces it, or its
+  # reference is dropped.
+  defp wait_for_bytes(%__MODULE__{} = data) do
+    if MessageBuffer.pending?(data.buffer) do
+      ref = make_ref()
+
+      {:next_state, :syncing, %__MODULE__{data | partial_message_ref: ref},
+       [{{:timeout, :partial_message}, @partial_message_timeout, ref}]}
+    else
+      {:next_state, :syncing, %__MODULE__{data | partial_message_ref: nil}}
+    end
+  end
+
   defp block_info(header) do
     %{
       era: header.era,
@@ -718,7 +750,14 @@ defmodule Xander.ChainSync do
   end
 
   defp reset_connection(%__MODULE__{} = data) do
-    %__MODULE__{data | socket: nil, buffer: MessageBuffer.new(), in_flight: 0, send_error: nil}
+    %__MODULE__{
+      data
+      | socket: nil,
+        buffer: MessageBuffer.new(),
+        in_flight: 0,
+        send_error: nil,
+        partial_message_ref: nil
+    }
   end
 
   defp retry_connect_action, do: {:state_timeout, @retry_connect_interval, :retry_connect}

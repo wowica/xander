@@ -1089,20 +1089,32 @@ defmodule Xander.ChainSyncTest do
 
   defp tcp(data, bytes), do: {:tcp, data.socket, bytes}
 
+  # The data of an event that stays in, or moves to, the syncing state. There is
+  # a timeout for the rest of a message only when the process waits for it.
+  defp syncing({:next_state, :syncing, %ChainSync{} = data}) do
+    assert data.partial_message_ref == nil
+    data
+  end
+
+  defp syncing({:next_state, :syncing, %ChainSync{} = data, actions}) do
+    assert [{{:timeout, :partial_message}, 30_000, ref}] = actions
+    assert is_reference(ref) and data.partial_message_ref == ref
+    assert MessageBuffer.pending?(data.buffer)
+    data
+  end
+
   # Sends each message to the syncing state, as separate socket reads. Before
   # the next read, the process handles the messages of the last one.
   defp deliver(data, messages) do
     Enum.reduce(messages, data, fn bytes, data ->
-      assert {:next_state, :syncing, data} = ChainSync.syncing(:info, tcp(data, bytes), data)
-      handle_rest_of_read(data)
+      :info |> ChainSync.syncing(tcp(data, bytes), data) |> syncing() |> handle_rest_of_read()
     end)
   end
 
   defp handle_rest_of_read(%ChainSync{socket: socket} = data) do
     receive do
       {:next_message, ^socket} = message ->
-        assert {:next_state, :syncing, data} = ChainSync.syncing(:info, message, data)
-        handle_rest_of_read(data)
+        :info |> ChainSync.syncing(message, data) |> syncing() |> handle_rest_of_read()
     after
       0 -> data
     end
@@ -2095,18 +2107,11 @@ defmodule Xander.ChainSyncTest do
   end
 
   # Delivers a read, and asserts that the state stays syncing.
-  defp read(data, bytes) do
-    assert {:next_state, :syncing, data} = ChainSync.syncing(:info, tcp(data, bytes), data)
-    data
-  end
+  defp read(data, bytes), do: :info |> ChainSync.syncing(tcp(data, bytes), data) |> syncing()
 
   # Delivers the message that the process sends to itself.
-  defp next_message(data) do
-    assert {:next_state, :syncing, data} =
-             ChainSync.syncing(:info, {:next_message, data.socket}, data)
-
-    data
-  end
+  defp next_message(data),
+    do: :info |> ChainSync.syncing({:next_message, data.socket}, data) |> syncing()
 
   describe "syncing/3 with several messages in one read" do
     test "handles one message for each event, in order, and arms the socket after the last one" do
@@ -2222,10 +2227,7 @@ defmodule Xander.ChainSyncTest do
         {data, effects} =
           for chunk <- chunk_binary(bytes, chunk_size), reduce: {pipelined_data(6), []} do
             {data, acc} ->
-              assert {:next_state, :syncing, data} =
-                       ChainSync.syncing(:info, tcp(data, chunk), data)
-
-              handle_until_armed(data, acc)
+              data |> read(chunk) |> handle_until_armed(acc)
           end
 
         assert effects |> Enum.filter(&match?({:block, _}, &1)) |> Enum.map(&elem(&1, 1)) ==
@@ -2594,6 +2596,62 @@ defmodule Xander.ChainSyncTest do
     end
   end
 
+  describe "the timeout for the rest of a message" do
+    defp partial_message(size), do: binary_part(build_roll_forward_response(1, 4), 0, size)
+
+    test "is set for a part of a segment, and for a complete segment with a part of a message" do
+      part_of_message = wrap_in_multiplexer(<<0x82, 0x03>>, 5)
+
+      for bytes <- [partial_message(3), partial_message(20), part_of_message] do
+        assert read(queued_data(), bytes).partial_message_ref
+      end
+    end
+
+    test "is not set when the buffer is empty" do
+      data = read(queued_data(), build_await_reply_response())
+      assert data.partial_message_ref == nil
+      assert first_connection().partial_message_ref == nil
+    end
+
+    test "starts again when more bytes arrive" do
+      <<first::binary-size(3), second::binary-size(3), _::binary>> = partial_message(20)
+      data = read(queued_data(), first)
+      later = read(data, second)
+      assert later.partial_message_ref != data.partial_message_ref
+
+      assert ChainSync.syncing({:timeout, :partial_message}, data.partial_message_ref, later) ==
+               :keep_state_and_data
+    end
+
+    test "has no effect after the message is complete" do
+      <<first::binary-size(20), rest::binary>> = build_roll_forward_response(1, 4)
+      %ChainSync{partial_message_ref: ref} = data = read(queued_data(), first)
+
+      # One complete message, and several ones.
+      for rest <- [rest, rest <> build_roll_forward_response(2, 4)] do
+        data = read(data, rest)
+        assert data.partial_message_ref == nil
+        assert ChainSync.syncing({:timeout, :partial_message}, ref, data) == :keep_state_and_data
+      end
+    end
+
+    test "connects again, with the recent points" do
+      data = first_connection() |> with_client(RecordingCloseClient)
+      %ChainSync{partial_message_ref: ref, socket: socket} = data = read(data, partial_message(9))
+
+      {result, log} =
+        with_log(fn -> ChainSync.syncing({:timeout, :partial_message}, ref, data) end)
+
+      assert {:next_state, :disconnected, %ChainSync{partial_message_ref: nil} = disconnected,
+              [{:state_timeout, 5_000, :retry_connect}]} = result
+
+      assert disconnected.buffer == %MessageBuffer{}
+      assert disconnected.recent_points == data.recent_points
+      assert log =~ "did not send the rest of a message"
+      assert_received {:closed, ^socket}
+    end
+  end
+
   describe "a malformed message" do
     defp malformed_payloads do
       tip = [[1, %CBOR.Tag{tag: :bytes, value: <<1::256>>}], 1]
@@ -2661,9 +2719,7 @@ defmodule Xander.ChainSyncTest do
       Process.put(:recv_chunk_size, byte_size(origin_not_found()))
       data = %ChainSync{queued_data() | sync_from: nil, in_flight: 0}
 
-      assert {:next_state, :syncing, data} =
-               ChainSync.catching_up(:internal, :find_intersection, data)
-
+      data = :internal |> ChainSync.catching_up(:find_intersection, data) |> syncing()
       assert [_read_tip, find_intersect, _request] = sent_requests()
       assert find_intersect_points(find_intersect) == [:origin]
 
@@ -2842,8 +2898,7 @@ defmodule Xander.ChainSyncTest do
         for bytes <- [build_roll_forward_response(1, 4) <> part, rest], reduce: queued_data() do
           data ->
             event = {:ssl, data.socket, bytes}
-            assert {:next_state, :syncing, data} = ChainSync.syncing(:info, event, data)
-            handle_rest_of_read(data)
+            :info |> ChainSync.syncing(event, data) |> syncing() |> handle_rest_of_read()
         end
 
       assert effects() == [{:block, 1}, :request, :armed, {:block, 2}, :request, :armed]
@@ -2973,8 +3028,7 @@ defmodule Xander.ChainSyncTest do
     end
 
     defp handle_mailbox(message, data) do
-      assert {:next_state, :syncing, data} = ChainSync.syncing(:info, message, data)
-      handle_mailbox(data)
+      :info |> ChainSync.syncing(message, data) |> syncing() |> handle_mailbox()
     end
   end
 

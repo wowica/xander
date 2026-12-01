@@ -34,6 +34,10 @@ points are all sent to the node before the first call of `handle_block/2` or
 `handle_rollback/2`, so syncing starts after the newest one that is on the
 node's chain. Of a longer list, only the newest 900 points and at most 100 of
 the older ones are sent.
+- `Xander.ChainSync` connects again when the node does not send the rest of a
+message for 30 seconds, for example on a connection that is half open. There is
+no timeout when no part of a message has arrived, because at the tip it is
+normal to wait for a block. Connecting to the node has a timeout of 10 seconds.
 - `Xander.CBOR`, an implementation of CBOR as specified by RFC 8949. ChainSync,
 the handshake and the replies to `Xander.Transaction` are decoded with it, because
 it tells invalid bytes from incomplete ones. The rest, and all the encoding, still
