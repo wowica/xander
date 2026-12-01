@@ -19,8 +19,7 @@ defmodule Xander.ChainSync do
 
   # Number of msgRequestNext sent to the node without waiting for their
   # replies. Pipelining the requests can hide the network round trip to a
-  # remote node while catching up, but it made syncing from a local Dingo
-  # node several times slower, so it is off by default.
+  # remote node while catching up. It is off by default.
   @default_max_in_flight 1
 
   @doc """
@@ -78,10 +77,13 @@ defmodule Xander.ChainSync do
   chain, and can receive the same block more than one time.
 
   Returning `{:ok, :next_block, new_state}` will request the next block once
-  it's made available. This is the only valid return value.
+  it's made available.
+
+  Returning `{:ok, :stop}` will close the connection to the node.
   """
   @callback handle_rollback(point :: map(), state) ::
               {:ok, :next_block, new_state}
+              | {:ok, :stop}
             when state: term(), new_state: term()
 
   alias Xander.ChainSync.Intersection
@@ -110,7 +112,6 @@ defmodule Xander.ChainSync do
     :socket,
     :network,
     buffer: MessageBuffer.new(),
-    queue: :queue.new(),
     # Points of the last blocks passed to the client, newest first. The
     # oldest one is the point that syncing started from, until enough blocks
     # follow it.
